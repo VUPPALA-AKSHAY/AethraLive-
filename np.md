@@ -3,8 +3,8 @@
 ## Package identity
 
 - Package: `aethralive`
-- Current published version: `0.2.0`
-- Prepared next version: `0.3.0` (hosted relay default and OpenCode task submission; publication awaits live verification).
+- Current published version: `0.3.0`, verified as the registry's `latest` version.
+- Changes in `0.3.0`: hosted relay default and OpenCode task submission. Real incoming Telegram task verification remains tracked separately in `todo.md`.
 - Registry: `https://registry.npmjs.org/`
 - npm account used: `vuppalaakshay`
 
@@ -75,4 +75,4 @@ Never publish from a directory containing `.env` if package inclusion rules have
 5. Run `npm publish` and complete npm's browser or 2FA challenge. Verify `npm view aethralive version` and `npm view aethralive dist-tags --json`; registry propagation may take a short time.
 6. Push the release commit and tag explicitly to the intended GitHub remote. Pushing GitHub changes and publishing npm are separate actions; a failure of either needs its own recovery.
 
-`npm install aethralive` installs a local dependency; `npm install --global aethralive` exposes the `aethralive` command on the user's PATH. `npx aethralive` can run the package without a global installation. Version `0.2.0` defaults to localhost; the prepared `0.3.0` uses `https://standing-armadillo-358.convex.site` automatically. Self-hosters may override it using `--relay` or `AETHRALIVE_RELAY`. Changing the GitHub README alone does not update the README already published inside version `0.2.0`; publish the new version after verification to update npm's package contents.
+`npm install aethralive` installs a local dependency; `npm install --global aethralive` exposes the `aethralive` command on the user's PATH. `npx aethralive` can run the package without a global installation. Version `0.2.0` defaults to localhost; the published `0.3.0` uses `https://standing-armadillo-358.convex.site` automatically. Self-hosters may override it using `--relay` or `AETHRALIVE_RELAY`. GitHub documentation changes do not alter a previously published npm tarball; a new package version is needed for changes to packaged files.

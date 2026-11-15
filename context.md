@@ -34,7 +34,7 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 ## Current package
 
 - npm package: `aethralive`
-- Published version: `0.2.0`
+- Published version: `0.3.0` (registry version and `latest` tag verified).
 - Node requirement: `>=24`
 - GitHub repository: `https://github.com/VUPPALA-AKSHAY/AethraLive-` (private)
 - Main branch: `main`
@@ -55,7 +55,7 @@ The original relay is a long-running Node process using native SQLite. A separat
 
 ## Two-way prompting in progress
 
-The current working tree adds a prompt capability to the agent adapter, implemented for OpenCode using `session.prompt` on the already selected session. The Convex relay can route a Telegram message to an active paired device, and `/devices` and `/use` resolve ambiguity. Codex and JSONL do not currently support remote prompting. This capability is implemented and mock-tested but has not been validated with a real Telegram user and OpenCode session or released to npm. See `todo.md` and `convex.md` for remaining work and failure behavior.
+Version `0.3.0` adds a prompt capability to the agent adapter, implemented for OpenCode using `session.prompt` on the already selected session. The Convex relay can route a Telegram message to an active paired device, and `/devices` and `/use` resolve ambiguity. Codex and JSONL do not currently support remote prompting. This capability is implemented, mock-tested, merged to `main`, and published to npm; real incoming Telegram task verification remains outstanding. See `todo.md` and `convex.md` for remaining work and failure behavior, and `techloies.md` for the detailed technology and connection map.
 
 ## Source map
 
