@@ -155,7 +155,9 @@ http.route({ path: "/commands/result", method: "POST", handler: httpAction(async
   const token = bearer(req);
   if (!token) return json(401, { error: "Device is unpaired or revoked." });
   let body: any;
-  try { body = await smallJson(req); } catch { return json(400, { error: "Invalid request." }); }
+  // Replies are up to 4000 characters; JSON escaping can triple that, so the
+  // default 4096-byte body limit would silently reject large results like /models.
+  try { body = await smallJson(req, 32 * 1024); } catch { return json(400, { error: "Invalid request." }); }
   if (typeof body?.id !== "string" || typeof body.ok !== "boolean") return json(400, { error: "Invalid result." });
   // Invalid Convex IDs must not expose internal errors.
   let result;

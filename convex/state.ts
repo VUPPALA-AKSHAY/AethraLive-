@@ -215,6 +215,21 @@ export const finishCommand = internalMutation({
   },
 });
 
+// Temporary diagnostic lens for the live command chain. Remove after debugging.
+export const debugState = internalQuery({
+  args: {},
+  handler: async ctx => {
+    const now = Date.now();
+    const devices = await ctx.db.query("devices").collect();
+    const commands = await ctx.db.query("commands").collect();
+    return {
+      now,
+      devices: devices.map(d => ({ id: d._id, name: d.name, chat: d.chat, controls: d.controls ?? null, session: d.session ?? null, revoked: d.revoked, lastSeenAgeMs: d.lastSeen === undefined ? null : now - d.lastSeen })),
+      commands: commands.map(c => ({ id: c._id, device: c.device, session: c.session, text: c.text, createdAgeMs: now - c.created, delivered: c.delivered })),
+    };
+  },
+});
+
 export const cleanup = internalMutation({
   args: {},
   handler: async ctx => {

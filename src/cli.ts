@@ -200,7 +200,7 @@ async function main() {
                 if (reply === undefined && error instanceof Error) reply = `The command could not be executed.\n${error.message}`.slice(0, 4000);
               }
             }
-            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}) }, abort.signal).catch(() => {});
+            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}) }, abort.signal).catch(error => { if (!(error instanceof ApiError && error.status === 404)) console.error('A command result could not be delivered to Telegram. It will not appear in the chat.', error instanceof Error ? error.message : error); });
           }
         } catch (error) {
           if (abort.signal.aborted) return;

@@ -95,7 +95,7 @@ describe("relay pairing state", () => {
     expect((await telegram(1, 1, `/start ${pair.token}`)).status).toBe(200);
     const headers = { authorization: `Bearer ${pair.credential}`, "content-type": "application/json" };
     expect((await t.fetch("/stream", { method: "POST", headers, body: JSON.stringify({ epoch: 1 }) })).status).toBe(200);
-    const poll = () => t.fetch("/commands/poll", { method: "POST", headers, body: JSON.stringify({ agent: "opencode", session: "session-1" }) });
+    const poll = () => t.fetch("/commands/poll", { method: "POST", headers, body: JSON.stringify({ agent: "opencode", session: "session-1", controls: true }) });
     expect((await poll()).status).toBe(200);
     const action = { kind: "text", id: "v2-1:0", key: "event-1", text: "Hello", epoch: 1 };
     expect((await t.fetch("/activity", { method: "POST", headers, body: JSON.stringify(action) })).status).toBe(200);
@@ -110,6 +110,14 @@ describe("relay pairing state", () => {
     const result = () => t.fetch("/commands/result", { method: "POST", headers, body: JSON.stringify({ id: command.id, ok: true }) });
     expect((await result()).status).toBe(200);
     expect((await result()).status).toBe(404);
+    // A maximum-size reply must fit the result endpoint's body limit. Regression:
+    // the default 4096-byte limit rejected large replies such as /models output,
+    // because JSON-escaped newlines double in size.
+    await telegram(4, 1, "/models");
+    const large: any = await (await poll()).json();
+    expect(large).toMatchObject({ text: "/models" });
+    const largeResult = await t.fetch("/commands/result", { method: "POST", headers, body: JSON.stringify({ id: large.id, ok: true, text: "x\n".repeat(2000) }) });
+    expect(largeResult.status).toBe(200);
   });
 
   test("multiple devices require an explicit choice and selection cannot cross users", async () => {
