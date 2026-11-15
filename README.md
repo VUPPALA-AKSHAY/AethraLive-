@@ -2,7 +2,7 @@
 
 Actual coding-agent activity in your private Telegram chat: readable streaming replies, expandable thoughts and tool cards, full output attachments, and automatic pause when a run stops. No AI summaries and no remote agent control.
 
-Formerly CodeRemote. The bot is [@AethraLiveBot](https://t.me/AethraLiveBot); its username is discovered from the relay token. This project is not published to npm or publicly hosted yet. Use the local commands until publication.
+Formerly CodeRemote. The bot is [@AethraLiveBot](https://t.me/AethraLiveBot); its username is discovered from the relay token. The CLI is published as [`aethralive`](https://www.npmjs.com/package/aethralive) (`0.2.0`). The shared relay still needs to be hosted by the relay owner.
 
 ## Run locally (relay owner only)
 
@@ -37,12 +37,11 @@ The relay holds the bot token and determines the recipient from the authenticate
 
 ## Install as an end user
 
-End users only need Node.js and the package/repository:
+End users only need Node.js and the published package:
 
 ```powershell
-npm.cmd install
-npm.cmd run build
-npm.cmd start -- connect --relay https://YOUR-HOSTED-RELAY
+npm.cmd install --global aethralive
+aethralive connect --relay https://YOUR-HOSTED-RELAY
 ```
 
 The command prints a QR code and pairing link. Scan it with Telegram and tap **Start**. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.
