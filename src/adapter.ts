@@ -6,7 +6,7 @@ import { openCodeActivity } from './activity.js';
 import { openCodeControls, type ControlResult } from './controls.js';
 
 export interface AgentAdapter {
-  sessions(): Promise<{ id: string; name: string }[]>;
+  sessions(): Promise<{ id: string; name: string; parent?: string; directory?: string; updated?: number }[]>;
   watch(session: string, signal: AbortSignal, onReady?: () => void): AsyncIterable<RawEvent>;
   prompt?(session: string, text: string, signal: AbortSignal): Promise<void>;
   control?(session: string, command: string, signal: AbortSignal): Promise<ControlResult>;
@@ -27,11 +27,11 @@ export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'sessi
       await client.session.prompt({ sessionID: session, text, delivery: 'queue' }, { signal });
     },
     async sessions() {
-      const sessions: { id: string; name: string }[] = [];
+      const sessions: Awaited<ReturnType<AgentAdapter['sessions']>> = [];
       let cursor: string | undefined;
       do {
         const result = await client.session.list({ cursor, limit: 100 });
-        for (const s of result.data) { parents.set(s.id, s.parentID); sessions.push({ id: s.id, name: s.title ?? s.id }); }
+        for (const s of result.data) { parents.set(s.id, s.parentID); sessions.push({ id: s.id, name: s.title ?? s.id, parent: s.parentID, directory: s.location?.directory, updated: s.time?.updated }); }
         cursor = result.cursor.next ?? undefined;
       } while (cursor);
       return sessions;

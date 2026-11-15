@@ -13,6 +13,7 @@ import { LiveQueue } from './lifecycle.js';
 import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
 import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
 import type { Action } from './protocol.js';
+import { printBanner } from './banner.js';
 
 type Config = { relay: string; credential: string; device: string; journal: string; session?: string; agent?: string; botUrl?: string };
 class ApiError extends Error { constructor(public status: number, message: string, public retryAfter = 1) { super(message); } }
@@ -24,23 +25,32 @@ function secureRelay(value: string) {
 }
 async function request(relay: string, path: string, method = 'GET', credential?: string, body?: unknown, signal?: AbortSignal) {
   const response = await fetch(relay + path, { method, headers: { ...(credential ? { authorization: `Bearer ${credential}` } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(55_000)]) : AbortSignal.timeout(55_000) });
-  const result = await response.json() as any;
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(55_000)]) : AbortSignal.timeout(55_000) }).catch(error => {
+      if (signal?.aborted) throw error;
+      throw new Error('Cannot reach the AethraLive relay. Check your internet connection and try again. Your saved pairing and session have been kept.');
+    });
+  const result = await response.json().catch(() => { throw new Error('The relay returned an unexpected response. Try again shortly; your saved pairing has been kept.'); }) as any;
   if (!response.ok) throw new ApiError(response.status, result.error ?? 'Relay request failed.', result.retryAfter ?? 1);
   return result;
 }
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-    relay: { type: 'string' }, session: { type: 'string' }, 'opencode-url': { type: 'string' }, agent: { type: 'string' }, events: { type: 'string' }, name: { type: 'string' }, home: { type: 'string' }, help: { type: 'boolean' },
+    relay: { type: 'string' }, session: { type: 'string' }, 'select-session': { type: 'boolean' }, 'opencode-url': { type: 'string' }, agent: { type: 'string' }, events: { type: 'string' }, name: { type: 'string' }, home: { type: 'string' }, help: { type: 'boolean' },
   } });
-  if (values.help) { console.log('aethralive [connect|status|stop|unpair|agents] [--agent opencode|codex|jsonl] [--events FILE] [--relay URL] [--session ID] [--home DIR]\nRun without a command to pair first, then stream. Use connect to pair without an agent. Node.js 24+ required.'); return; }
+  if (values.help) { console.log('aethralive [connect|status|stop|unpair|agents|ghost] [--agent opencode|codex|jsonl] [--events FILE] [--relay URL] [--session ID] [--select-session] [--home DIR]\nRun without a command to pair by QR/code, then resume the last session automatically. Use connect to pair without an agent. Node.js 24+ required.'); return; }
   const command = positionals[0] ?? 'watch';
+  if (command === 'watch' || command === 'connect') printBanner();
   if (command === 'agents') { console.log(AGENTS.join('\n')); return; }
   if (!['watch', 'connect', 'status', 'stop', 'unpair', 'ghost'].includes(command)) throw new Error(`Unknown command: ${command}`);
   const directory = resolve(values.home ?? process.env.AETHRALIVE_HOME ?? join(homedir(), '.aethralive'));
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const configPath = join(directory, 'config.json'), lockPath = join(directory, 'watcher.json');
+  const pairingPath = join(directory, 'pending-pairing.json');
   let config = readJson<Config | undefined>(configPath, undefined);
+  const resumePath = join(directory, 'resume.json');
+  const remember = (c: Config) => { if (c.session && c.agent) saveJson(resumePath, { session: c.session, agent: c.agent }); };
+  if (config) remember(config);
+  const previous = readJson<{ session?: string; agent?: string }>(resumePath, {});
   let lock = readJson<{ pid: number; instance: string } | undefined>(lockPath, undefined);
   let running = false;
   if (lock) { try { process.kill(lock.pid, 0); running = true; } catch (error: any) { running = error.code === 'EPERM'; } }
@@ -69,11 +79,34 @@ async function main() {
     }
     return;
   }
-  if (command === 'connect' && running) {
-    if (!config) throw new Error('Pairing is already waiting in the original terminal. Use its QR code or link.');
-    const device = await request(config.relay, '/device', 'GET', config.credential);
-    console.log(`Already connected to Telegram. Your watcher keeps running.\n${device.botUrl ?? config.botUrl ?? 'Open your paired bot in Telegram.'}`);
-    return;
+  if ((command === 'connect' || command === 'watch') && running) {
+    if (!config) {
+      const pending = readJson<{ url: string; code?: string; expires: number } | undefined>(pairingPath, undefined);
+      if (pending && pending.expires > Date.now()) {
+        console.log(await QRCode.toString(pending.url, { type: 'terminal', small: true }));
+        console.log(`Pairing is waiting in your original terminal.\n${pending.url}\n${pending.code ? 'Send this code to the bot: ' + pending.code : 'Scan the QR and tap Start.'}`); return;
+      }
+      throw new Error('Pairing is already waiting in the original terminal. Use its QR code or link.');
+    }
+    let restart = false;
+    try {
+      const device = await request(config.relay, '/device', 'GET', config.credential);
+      if (config.session || command === 'connect') {
+        console.log(`Already connected to Telegram. Your watcher keeps running.\n${device.botUrl ?? config.botUrl ?? 'Open your paired bot in Telegram.'}\nSend /start in Telegram to check its status. No new QR is needed.`);
+        return;
+      }
+      restart = true; console.log('Finishing setup: replacing the watcher waiting for a session selection.');
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) throw error;
+      restart = true;
+    }
+    if (restart) {
+      // Ask our existing watcher to exit; never kill an arbitrary PID from a stale lock.
+      writeFileSync(join(directory, `stop-${lock!.instance}`), 'stop');
+      for (let i = 0; i < 40 && existsSync(lockPath); i++) await delay(250);
+      if (existsSync(lockPath)) throw new Error('The revoked watcher is still shutting down. Retry npx aethralive in a few seconds.');
+      running = false; lock = undefined;
+    }
   }
   if (running) throw new Error('A watcher is already running. Use aethralive stop first.');
   if (lock) unlinkSync(lockPath);
@@ -90,25 +123,37 @@ async function main() {
   const timer = setInterval(() => { if (existsSync(stopPath)) stop(); }, 250);
   try {
     if (config && values.relay && secureRelay(values.relay) !== config.relay) throw new Error('Unpair before switching relays.');
+    const savedRelay = config?.relay;
     if (config) {
       try { const device = await request(config.relay, '/device', 'GET', config.credential, undefined, abort.signal); config.botUrl = device.botUrl ?? config.botUrl; }
-      catch (error) { if (error instanceof ApiError && error.status === 401) { unlinkSync(configPath); config = undefined; } else throw error; }
+      catch (error) { if (error instanceof ApiError && error.status === 401) { unlinkSync(configPath); config = undefined; console.log('Previous access was revoked. Create a new connection below; your last session is saved.'); } else throw error; }
+      if (config) console.log('Telegram is already paired. No new QR is needed; resuming your session.');
     }
-    if (!config) {
-      const relay = secureRelay(values.relay ?? process.env.AETHRALIVE_RELAY ?? 'https://standing-armadillo-358.convex.site');
+    while (!config && !abort.signal.aborted) {
+      const relay = secureRelay(values.relay ?? savedRelay ?? process.env.AETHRALIVE_RELAY ?? 'https://standing-armadillo-358.convex.site');
       const pairing = await request(relay, '/pairings', 'POST', undefined, { name: values.name ?? hostname() }, abort.signal);
       const qrPath = join(directory, 'pairing.png');
+      saveJson(pairingPath, { url: pairing.url, code: pairing.code, expires: pairing.expires });
       await QRCode.toFile(qrPath, pairing.url, { width: 360, margin: 2 });
       console.log('\nConnect AethraLive to Telegram\n');
       console.log(await QRCode.toString(pairing.url, { type: 'terminal', small: true }));
       console.log(`Scan the QR above, or open this Telegram link:\n${pairing.url}\n\nQR image: ${qrPath}\nTap Start in Telegram to finish. This code expires in 10 minutes.\nIf the link does not open, find the bot in Telegram and send:\n/start ${pairing.token}`);
+      if (pairing.code) console.log(`\nNo link needed: open @${new URL(pairing.url).pathname.slice(1)} in Telegram and send this code:\n\n  ${pairing.code}\n\nWaiting for you to pair. Keep this terminal open.\n`);
       while (!abort.signal.aborted) {
-        const result = await request(relay, '/pairings/status', 'GET', pairing.poll, undefined, abort.signal);
+        let result;
+        try { result = await request(relay, '/pairings/status', 'GET', pairing.poll, undefined, abort.signal); }
+        catch (error) {
+          if (error instanceof ApiError && error.status === 410) { console.log('Code expired or revoked. Generating a fresh QR and code...'); break; }
+          if (abort.signal.aborted) throw error;
+          console.log('Waiting for relay connection; your pairing code is still shown above.');
+          await delay(2000, undefined, { signal: abort.signal }); continue;
+        }
         if (result.paired) {
           const bot = new URL(pairing.url); bot.search = '';
-          config = { relay, credential: pairing.credential, device: result.device, journal: `history-${randomUUID()}`, botUrl: bot.toString() };
+          config = { relay, credential: pairing.credential, device: result.device, journal: `history-${randomUUID()}`, botUrl: bot.toString(), ...previous };
           saveJson(configPath, config);
           if (existsSync(qrPath)) unlinkSync(qrPath);
+          if (existsSync(pairingPath)) unlinkSync(pairingPath);
           console.log('Telegram connected successfully.'); break;
         }
         await delay(1000, undefined, { signal: abort.signal });
@@ -124,9 +169,19 @@ async function main() {
     const sessions = await adapter.sessions();
     let session = values.session;
     if (session && !sessions.some(s => s.id === session)) throw new Error(`Selected session was not found for ${agent}.`);
+    if (!session && !values['select-session'] && config.agent === agent && sessions.some(s => s.id === config?.session)) {
+      session = config.session; console.log(`Resuming your last session: ${sessions.find(s => s.id === session)!.name}`);
+    }
     if (!session) {
       if (!sessions.length) throw new Error(`No ${agent} sessions found. Start your agent first; Telegram pairing has been saved.`);
       if (sessions.length === 1) session = sessions[0].id;
+      else if (!values['select-session']) {
+        const roots = sessions.filter(s => !s.parent);
+        const here = roots.filter(s => s.directory && resolve(s.directory).toLowerCase() === resolve(process.cwd()).toLowerCase());
+        const candidates = here.length ? here : roots.length ? roots : sessions;
+        session = [...candidates].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))[0].id;
+        console.log(`Selected recent session: ${sessions.find(s => s.id === session)!.name}\nUse /sessions in Telegram to change chats, or --select-session for the terminal picker.`);
+      }
       else {
         if (!process.stdin.isTTY) throw new Error('Multiple sessions found. Pass --session ID. Telegram pairing has been saved.');
         sessions.forEach((s, i) => console.log(`${i + 1}. ${s.name} (${s.id})`));
@@ -136,7 +191,7 @@ async function main() {
       }
     }
     const active = config;
-    active.session = session; active.agent = agent; saveJson(configPath, active);
+    active.session = session; active.agent = agent; saveJson(configPath, active); remember(active);
     const journal = new Journal(join(directory, active.journal));
     const live = new LiveQueue(journal, session!);
     let syncedEpoch: number | undefined;
@@ -163,7 +218,7 @@ async function main() {
         if (!switched && !(pendingSession && pendingSession !== activeSession)) return;
         const next = pendingSession!; pendingSession = undefined;
         live.switchRoot(next);
-        activeSession = next; active.session = next; saveJson(configPath, active);
+        activeSession = next; active.session = next; saveJson(configPath, active); remember(active);
         turn = new AbortController();
         console.log(`Now streaming ${next}. New chats keep streaming here.`);
       }
@@ -235,7 +290,12 @@ async function main() {
       stop(); await Promise.all([delivery, commands]).catch(() => {});
       // Revocation removes all remote control, so an active Ghost Mode session must
       // restore the original power settings immediately, not at its expiry deadline.
-      if (fatal instanceof ApiError && fatal.status === 401) await ghostOff(directory).catch(() => {});
+      if (fatal instanceof ApiError && fatal.status === 401) {
+        remember(active);
+        if (existsSync(configPath)) unlinkSync(configPath);
+        await ghostOff(directory).catch(() => {});
+        console.log('Telegram access was revoked. Run npx aethralive for a fresh QR/code. Your last session is saved.');
+      }
     }
     if (fatal) throw fatal;
     console.log(`Stopped. ${journal.pending} source events pending delivery.`);
@@ -245,6 +305,7 @@ async function main() {
     if (existsSync(stopPath)) unlinkSync(stopPath);
     const qrPath = join(directory, 'pairing.png');
     if (existsSync(qrPath)) unlinkSync(qrPath);
+    if (existsSync(pairingPath)) unlinkSync(pairingPath);
   }
 }
 main().catch(error => {

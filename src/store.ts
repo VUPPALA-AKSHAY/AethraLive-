@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { pairingCode, normalizeCode } from './pairing.js';
 
 export const secret = () => randomBytes(32).toString('base64url');
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -20,29 +21,35 @@ export class Store {
       CREATE TABLE IF NOT EXISTS messages(device TEXT, key TEXT, message INTEGER, PRIMARY KEY(device, key));
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
       CREATE TABLE IF NOT EXISTS streams(device TEXT PRIMARY KEY, epoch INTEGER);`);
+    if (!(this.db.prepare('PRAGMA table_info(pairings)').all() as any[]).some(c => c.name === 'code')) this.db.exec('ALTER TABLE pairings ADD COLUMN code TEXT');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS pairings_code ON pairings(code)');
   }
   createPair(name: string) {
     this.db.prepare('DELETE FROM pairings WHERE expires < ?').run(Date.now());
     const token = secret(), poll = secret(), credential = secret();
+    const code = pairingCode(randomBytes(12));
     const expires = Date.now() + 10 * 60_000;
-    this.db.prepare('INSERT INTO pairings(token,poll,credential,name,expires) VALUES(?,?,?,?,?)')
-      .run(hash(token), hash(poll), hash(credential), name.slice(0, 100), expires);
-    return { token, poll, credential, expires };
+    this.db.prepare('INSERT INTO pairings(token,poll,credential,name,expires,code) VALUES(?,?,?,?,?,?)')
+      .run(hash(token), hash(poll), hash(credential), name.slice(0, 100), expires, hash(normalizeCode(code)!));
+    return { token, code, poll, credential, expires };
   }
   pair(token: string, chat: string, user: string): boolean {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const row = this.db.prepare('SELECT * FROM pairings WHERE token=?').get(hash(token)) as any;
+      if (chat !== user) { this.db.exec('ROLLBACK'); return false; }
+      const code = normalizeCode(token);
+      const row = this.db.prepare(code ? 'SELECT * FROM pairings WHERE code=?' : 'SELECT * FROM pairings WHERE token=?').get(hash(code ?? token)) as any;
       if (!row || row.device || row.expires < Date.now()) { this.db.exec('ROLLBACK'); return false; }
       const id = secret();
       this.db.prepare('INSERT INTO devices(id,credential,chat,user,name) VALUES(?,?,?,?,?)').run(id, row.credential, chat, user, row.name);
-      this.db.prepare('UPDATE pairings SET device=? WHERE token=?').run(id, hash(token));
+      this.db.prepare('UPDATE pairings SET device=? WHERE token=?').run(id, row.token);
       this.db.exec('COMMIT'); return true;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   poll(poll: string) {
     const row = this.db.prepare('SELECT device,expires FROM pairings WHERE poll=?').get(hash(poll)) as any;
     if (!row || row.expires < Date.now()) throw new HttpError(410, 'Pairing expired. Start again.');
+    if (row.device && (this.db.prepare('SELECT revoked FROM devices WHERE id=?').get(row.device) as any)?.revoked) throw new HttpError(410, 'Pairing revoked. Start again.');
     return { paired: Boolean(row.device), device: row.device ?? undefined };
   }
   authenticate(credential: string): Device {

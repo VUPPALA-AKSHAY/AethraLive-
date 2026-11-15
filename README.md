@@ -59,11 +59,13 @@ Requires **Node.js 24+** and an existing supported coding agent.
 npx.cmd aethralive
 ```
 
-1. Scan the QR code or open the pairing link.
-2. Tap **Start** in Telegram.
-3. Select your OpenCode session.
-4. Keep the watcher and OpenCode running.
-5. Send a message in Telegram to queue the next task in that same session; its activity streams back.
+1. On first use, send the printed **AL- code** directly to **@AethraLiveBot**. Alternatively, scan the QR/open the link and tap **Start**.
+2. Wait for **Streaming** in the terminal. AethraLive resumes your saved session automatically. On first use it selects a recent main session, preferring the current project.
+3. Keep the watcher and OpenCode running, then send your task in Telegram. Use `/sessions` to choose a different chat.
+
+Already paired? The next run resumes without another QR. After `/revoke`, run `npx aethralive` again for a fresh QR/code; the last session selection stays saved. Codes expire after ten minutes and refresh automatically while the terminal waits. A code already used by your own account reports that you are connected instead of asking you to pair again.
+
+If Telegram links do not open, search for **@AethraLiveBot** inside Telegram and paste the AL- code; no browser is needed. `/start` reports whether you are connected, paired but offline, or need to pair. On upgrading an existing installation, use `npx aethralive@latest` (inside a source checkout, build the updated source with `npm.cmd run build`).
 
 With multiple active devices, send `/devices` and choose one with `/use <device-id>`.
 
@@ -82,7 +84,7 @@ npm.cmd install --global aethralive
 aethralive connect
 ```
 
-The command prints a QR code and pairing link. Scan it with Telegram and tap **Start**. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.
+The command prints a QR, pairing link, and an AL- code that you can send directly to the bot. `connect` pairs only; run `aethralive` afterward to start the watcher. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.
 
 ### From source (relay owner / contributor)
 
@@ -166,6 +168,7 @@ aethralive ghost on|off|status|install|remove
 | --- | --- |
 | `--agent <name>` | `opencode`, `codex`, or `jsonl`. |
 | `--session <id>` | Session id (OpenCode/JSONL). |
+| `--select-session` | Show the terminal picker instead of automatically resuming/selecting a session. |
 | `--events <file>` | Events file (Codex/JSONL). |
 | `--opencode-url <url>` | Explicit OpenCode endpoint. |
 | `--home <dir>` / `AETHRALIVE_HOME` | Override home directory. |

@@ -13,6 +13,59 @@ import { createRelay } from '../relay.js';
 import type { TelegramApi } from '../telegram.js';
 
 const cli = fileURLToPath(new URL('../cli.js', import.meta.url));
+
+test('revocation re-pairs by typed code and resumes the saved session without a picker', { timeout: 30_000 }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aethralive-resume-')), home = join(directory, 'home'); mkdirSync(home);
+  const store = new Store(join(directory, 'relay.sqlite'));
+  const calls: any[] = [];
+  const relay = createRelay(store, { async call(method, data) { calls.push({ method, data }); return { message_id: calls.length }; } }, 'test_bot');
+  const old = store.createPair('laptop'); store.pair(old.token, '101', '101'); store.revokeUser('101');
+  let source: ServerResponse | undefined;
+  const opencode = createServer((req, res) => {
+    if (req.url === '/api/session?limit=100' || new URL(req.url!, 'http://local').pathname === '/api/session') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'recent', title: 'Newer chat' }, { id: 'saved', title: 'My saved chat' }], cursor: {} }));
+    } else if (new URL(req.url!, 'http://local').pathname === '/api/event') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' }); source = res;
+      res.write(`data: ${JSON.stringify({ type: 'server.connected', data: {} })}\n\n`);
+    } else { res.writeHead(404); res.end(); }
+  });
+  relay.server.listen(0, '127.0.0.1'); opencode.listen(0, '127.0.0.1');
+  await Promise.all([once(relay.server, 'listening'), once(opencode, 'listening')]);
+  const relayUrl = `http://127.0.0.1:${(relay.server.address() as any).port}`;
+  const sourceUrl = `http://127.0.0.1:${(opencode.address() as any).port}`;
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ relay: relayUrl, credential: old.credential, device: 'old', journal: 'old-history', agent: 'opencode', session: 'saved' }));
+  let child: ChildProcess | undefined, output = '';
+  const launch = () => {
+    output = '';
+    child = spawn(process.execPath, [cli, '--home', home, '--relay', relayUrl, '--opencode-url', sourceUrl], { windowsHide: true });
+    child.stdout!.on('data', c => { output += c; }); child.stderr!.on('data', c => { output += c; });
+  };
+  try {
+    launch();
+    await until(() => /AL-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/.test(output) || child!.exitCode !== null, 'fresh code after revoke');
+    const code = /AL-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/.exec(output)?.[0]; assert.ok(code, output);
+    assert.match(output, /AethraLive \|/);
+    await relay.update({ message: { chat: { id: 101, type: 'private' }, from: { id: 101 }, text: code.toLowerCase() } });
+    await until(() => output.includes('Streaming saved') || child!.exitCode !== null, 'resume without terminal input');
+    assert.match(output, /Streaming saved/); assert.doesNotMatch(output, /Session number:/);
+    const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
+    assert.equal(config.session, 'saved'); assert.notEqual(config.credential, old.credential);
+    assert.equal(store.authenticate(config.credential).user, '101');
+    assert.throws(() => store.authenticate(old.credential), /revoked/);
+    let exited = once(child!, 'exit'); await run(['stop', '--home', home]); await exited;
+    launch();
+    await until(() => output.includes('Streaming saved') || child!.exitCode !== null, 'second startup');
+    assert.match(output, /No new QR is needed/); assert.doesNotMatch(output, /AL-[A-Z2-9]{4}-/);
+    assert.match(output, /Streaming saved/);
+    exited = once(child!, 'exit'); await run(['stop', '--home', home]); await exited;
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await once(child, 'exit').catch(() => {}); }
+    source?.end(); opencode.closeAllConnections(); relay.server.closeAllConnections();
+    await Promise.all([new Promise<void>(r => opencode.close(() => r())), new Promise<void>(r => relay.server.close(() => r()))]);
+    store.close(); if (resolve(directory).startsWith(resolve(tmpdir()) + sep)) rmSync(directory, { recursive: true, force: true });
+  }
+});
 async function until(check: () => boolean, description: string) {
   const deadline = Date.now() + 10_000;
   while (!check()) {
@@ -163,7 +216,11 @@ test('watcher submits a Telegram task to the selected OpenCode session and repor
   let source: ServerResponse | undefined;
   const opencode = createServer(async (req, res) => {
     const path = new URL(req.url!, 'http://localhost').pathname;
-    if (path === '/api/session') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ id: 'selected', title: 'test' }], cursor: {} })); }
+    if (path === '/api/session') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [
+      { id: 'child', parentID: 'selected', title: 'Subagent', location: { directory: process.cwd() }, time: { updated: 999 } },
+      { id: 'elsewhere', title: 'Other project', location: { directory: join(directory, 'elsewhere') }, time: { updated: 998 } },
+      { id: 'selected', title: 'test', location: { directory: process.cwd() }, time: { updated: 1 } },
+    ], cursor: {} })); }
     else if (path === '/api/event') { res.writeHead(200, { 'content-type': 'text/event-stream' }); source = res; res.write(`data: ${JSON.stringify({ type: 'server.connected', data: {} })}\n\n`); }
     else if (path === '/api/session/selected/prompt') {
       let raw = ''; for await (const chunk of req) raw += chunk;
@@ -178,7 +235,7 @@ test('watcher submits a Telegram task to the selected OpenCode session and repor
   writeFileSync(join(home, 'config.json'), JSON.stringify({ relay: relayUrl, credential: 'x'.repeat(43), device: 'device', journal: 'history' }));
   let child: ChildProcess | undefined, output = '';
   try {
-    child = spawn(process.execPath, [cli, '--home', home, '--opencode-url', sourceUrl, '--session', 'selected'], { windowsHide: true });
+    child = spawn(process.execPath, [cli, '--home', home, '--opencode-url', sourceUrl], { windowsHide: true });
     child.stdout!.on('data', chunk => { output += chunk; }); child.stderr!.on('data', chunk => { output += chunk; });
     await until(() => Boolean(reported) || child!.exitCode !== null, 'prompt result');
     assert.equal(promptPath, '/api/session/selected/prompt', output);

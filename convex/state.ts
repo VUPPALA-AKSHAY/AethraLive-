@@ -1,5 +1,6 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
+import { pairingHelp } from "../src/pairing";
 
 // CLI administrator-only migration. Device credentials stay hashed.
 export const importDevice = internalMutation({
@@ -38,6 +39,7 @@ export const pairStatus = internalQuery({
   handler: async (ctx, args) => {
     const pair = await ctx.db.query("pairings").withIndex("by_poll", q => q.eq("pollHash", args.pollHash)).unique();
     if (!pair || pair.expires < args.now) return null;
+    if (pair.device) { const device = await ctx.db.get(pair.device); if (!device || device.revoked) return null; }
     return { paired: !!pair.device, ...(pair.device ? { device: pair.device } : {}) };
   },
 });
@@ -64,14 +66,29 @@ export const revokeUser = internalMutation({
 });
 
 export const consumePairUpdate = internalMutation({
-  args: { updateId: v.number(), tokenHash: v.string(), chat: v.string(), user: v.string(), now: v.number() },
+  args: { updateId: v.number(), tokenHash: v.string(), code: v.optional(v.boolean()), chat: v.string(), user: v.string(), now: v.number() },
   handler: async (ctx, args) => {
     if (await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique()) return "duplicate" as const;
     await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
-    const pair = await ctx.db.query("pairings").withIndex("by_token", q => q.eq("tokenHash", args.tokenHash)).unique();
-    if (!pair || pair.device || pair.expires < args.now) return "invalid" as const;
+    if (args.chat !== args.user) return "invalid" as const;
+    const key = `pair-attempt:${args.user}`;
+    const limit = await ctx.db.query("limits").withIndex("by_key", q => q.eq("key", key)).unique();
+    if (limit && args.now - limit.start < 60000 && limit.count >= 10) return "limited" as const;
+    if (!limit) await ctx.db.insert("limits", { key, start: args.now, count: 1 });
+    else await ctx.db.patch(limit._id, { start: args.now - limit.start >= 60000 ? args.now : limit.start, count: args.now - limit.start >= 60000 ? 1 : limit.count + 1 });
+    const pair = args.code
+      ? await ctx.db.query("pairings").withIndex("by_code", q => q.eq("codeHash", args.tokenHash)).unique()
+      : await ctx.db.query("pairings").withIndex("by_token", q => q.eq("tokenHash", args.tokenHash)).unique();
+    if (!pair || pair.expires < args.now) return "invalid" as const;
+    if (pair.device) {
+      const device = await ctx.db.get(pair.device);
+      return device && !device.revoked && device.user === args.user && device.chat === args.chat ? "already" as const : "invalid" as const;
+    }
     const device = await ctx.db.insert("devices", { credentialHash: pair.credentialHash, chat: args.chat, user: args.user, name: pair.name, revoked: false });
     await ctx.db.patch(pair._id, { device });
+    const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
+    if (selection) await ctx.db.patch(selection._id, { device });
+    else await ctx.db.insert("selections", { user: args.user, device });
     return "paired" as const;
   },
 });
@@ -98,7 +115,7 @@ export const setEpoch = internalMutation({
 });
 
 export const limitedPair = internalMutation({
-  args: { tokenHash: v.string(), pollHash: v.string(), credentialHash: v.string(), name: v.string(), expires: v.number(), now: v.number() },
+  args: { tokenHash: v.string(), codeHash: v.optional(v.string()), pollHash: v.string(), credentialHash: v.string(), name: v.string(), expires: v.number(), now: v.number() },
   handler: async (ctx, args) => {
     const limit = await ctx.db.query("limits").withIndex("by_key", q => q.eq("key", "pairings")).unique();
     if (limit && args.now - limit.start < 60000 && limit.count >= 100) return false;
@@ -106,6 +123,7 @@ export const limitedPair = internalMutation({
     else if (args.now - limit.start >= 60000) await ctx.db.patch(limit._id, { start: args.now, count: 1 });
     else await ctx.db.patch(limit._id, { count: limit.count + 1 });
     const { now: _now, ...pair } = args;
+    if (args.codeHash && await ctx.db.query("pairings").withIndex("by_code", q => q.eq("codeHash", args.codeHash)).first()) return false;
     await ctx.db.insert("pairings", pair); return true;
   },
 });
@@ -153,8 +171,11 @@ export const telegramCommand = internalMutation({
     const previous = await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique();
     if (previous) return null;
     await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
-    const devices = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => !d.revoked && d.chat === args.chat && (d.lastSeen ?? 0) >= args.now - 20000);
-    if (args.text === "/devices") return devices.length ? "Active devices:\n" + devices.map(d => `${d.name} · ${d.agent}\n/use ${d._id}`).join("\n") : "No active prompt-capable devices. Start an OpenCode watcher first.";
+    const paired = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => !d.revoked && d.chat === args.chat);
+    const devices = paired.filter(d => (d.lastSeen ?? 0) >= args.now - 20000 && d.session);
+    const offline = paired.length ? 'Your Telegram is paired, but the laptop watcher is offline or still connecting. Open OpenCode and run npx aethralive on that laptop. No new QR is needed. Wait for "Streaming" in the terminal, then send your task.' : 'No active connection. ' + pairingHelp;
+    if (args.text === '/start' || args.text === '/help') return devices.length ? 'Connected. Send a task to continue your session, or use /menu for controls and /sessions to change chats. Use /devices if you have multiple laptops.' : offline;
+    if (args.text === "/devices") return devices.length ? "Active devices:\n" + devices.map(d => `${d.name} · ${d.agent}\n/use ${d._id}`).join("\n") : offline;
     if (args.text.startsWith("/use ")) {
       const target = devices.find(d => d._id === args.text.slice(5).trim());
       if (!target) return "Device not available. Send /devices to see your active devices.";
@@ -166,7 +187,7 @@ export const telegramCommand = internalMutation({
     if (args.text.startsWith("/")) {
       const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
       const device = selection ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
-      if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a command." : "No active device. Start an OpenCode watcher first.";
+      if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a command." : offline;
       if (device.controls !== true) return `${device.name} is running an older aethralive without remote commands. On the laptop run: npm install -g aethralive@latest, then start it again.`;
       const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
       if (pending.length >= 10) return "The device task queue is full. Try again later.";
@@ -176,7 +197,7 @@ export const telegramCommand = internalMutation({
     if (!args.text.trim() || args.text.length > 4000) return "Task must contain 1–4000 characters.";
     const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
     const device = selection ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
-    if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a task." : "No active prompt-capable device. Start an OpenCode watcher first.";
+    if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a task." : offline;
     const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
     if (pending.length >= 10) return "The device task queue is full. Try again later.";
     await ctx.db.insert("commands", { device: device._id, session: device.session, text: args.text, created: args.now, delivered: false });

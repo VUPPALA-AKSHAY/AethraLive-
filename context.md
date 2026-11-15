@@ -33,6 +33,10 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 
 ## Current package
 
+Pairing repair (2026-11-16, release 0.3.4): the CLI now prints a banner and supports a separate 60-bit AL- code as a fallback to Telegram links. The relay accepts a code sent alone, `/pair CODE`, or `/start CODE`; legacy deep links still work. Codes are hashed and expire in ten minutes. A private user's code redemption is rate-limited to ten attempts per minute and is atomic with webhook deduplication. A used code cannot transfer ownership or revive a revoked device. Repeating a valid consumed code from its original owner returns an already-connected message. `/start` reports the owner's actual connection state.
+
+The saved session/agent are also stored in `resume.json` without device credentials. Revocation clears invalid credentials but preserves this selection. First use chooses a recent non-child session, preferring the current project directory; later runs resume the saved ID. `--select-session` explicitly opens the terminal picker. With the same home directory, a repeated launch redisplays pending pairing details or reports that a valid watcher is already running. A legacy watcher stuck before session selection is asked to stop through its own stop file, then setup continues. No OpenCode configuration or power settings are changed by these onboarding fixes.
+
 - npm package: `aethralive`
 - Published version: `0.3.0` (registry version and `latest` tag verified).
 - Node requirement: `>=24`

@@ -1,5 +1,20 @@
 # AethraLive: Convex and two-way Telegram work
 
+## Pairing and reconnect repair — 2026-11-16
+
+- [x] Trace supplied logs: pairing succeeded, but the old CLI waited at a 400+ session picker before registering a prompt-capable device.
+- [x] Add the large AethraLive terminal banner, QR fallback code, and pending-code redisplay.
+- [x] Resume the saved session; keep selection in credential-free `resume.json` across revocation/unpairing.
+- [x] First startup selects a recent main session, preferring the current directory; retain an explicit `--select-session` picker.
+- [x] Accept case-insensitive AL- codes directly or through `/pair`; expire after ten minutes, hash storage, rate-limit attempts, preserve private-chat ownership.
+- [x] Make repeated pairing by the same owner idempotent; revoked codes cannot re-enable access; fresh pairing selects the new device.
+- [x] Make `/start` distinguish unpaired, paired/offline and active devices. Deploy production Convex changes and register `/pair` in the bot menu.
+- [x] Run automated CLI/relay isolation and reconnection tests, package allowlist review, and runtime dependency audit.
+- [x] Verify the real local watcher is online: selected Greeting (`ses_e1f362113ffeyruQSOXShDEKGs`), Convex heartbeat age three seconds after restart. No synthetic agent task was submitted.
+- [x] Verify 39 Node tests and 15 Convex tests; rerun the five CLI integration tests after the final startup changes. Runtime audit: zero advisories. Package preview: 57 allowed files, no local credentials/state.
+- [ ] Publish and verify npm 0.3.4 (npm browser/2FA confirmation pending).
+- [ ] Push checked changes to main. Real user Telegram task verification remains separate from mock tests.
+
 - [x] Authorize Convex and create an isolated development project under `vuppala-akshay`.
 - [x] Provision production deployment and verify its HTTPS health endpoint.
 - [x] Configure the approved existing bot token, migrate device credentials, activate the Convex webhook, and restart the existing OpenCode watcher.

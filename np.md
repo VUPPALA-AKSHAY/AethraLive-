@@ -55,6 +55,8 @@ npm view aethralive dist-tags --json
 
 ## User installation
 
+Release 0.3.4 fixes QR/code onboarding and reconnects. For the shared hosted bot, users run `npx aethralive@latest`; no relay URL or token is required. A bare `npx aethralive` inside this source repository can resolve the local package, so source users must build after pulling changes. `npm start` loads `.env` whereas `npx aethralive` uses shell environment variables; keep `--home`/`AETHRALIVE_HOME` consistent to reuse the same pairing and session. The CLI prints a new QR/code only when unpaired or revoked; an already paired installation resumes automatically. A fresh pairing preserves the previous saved session but creates fresh credentials and a fresh local delivery journal.
+
 ```powershell
 npm.cmd install --global aethralive
 aethralive connect --relay https://relay.example.com

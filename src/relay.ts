@@ -4,6 +4,7 @@ import { HttpError, Store, hash, type Device } from './store.js';
 import { MAX_TEXT, telegramText, escapeHtml, type Action } from './protocol.js';
 import { TelegramError, type TelegramApi } from './telegram.js';
 import { WIDGET_HTML, widgetData, type WidgetStatus } from './widget.js';
+import { pairingInput, pairingHelp } from './pairing.js';
 
 async function json(req: IncomingMessage): Promise<any> {
   let size = 0; const chunks: Buffer[] = [];
@@ -108,19 +109,24 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
       } else throw error;
     }
   }
+  const pairAttempts = new Map<string, { count: number; expires: number }>();
   async function update(update: any) {
     const m = update?.message;
     if (!m || m.chat?.type !== 'private' || !m.from || m.from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== m.from.id) return;
     const text = String(m.text ?? '');
-    const start = /^\/start(?:@\w+)? ([A-Za-z0-9_-]{43})$/.exec(text);
+    const start = pairingInput(text);
     if (start) {
-      const paired = store.pair(start[1], String(m.chat.id), String(m.from.id));
+      for (const [key, value] of pairAttempts) if (value.expires < Date.now()) pairAttempts.delete(key);
+      const key = String(m.from.id), attempt = pairAttempts.get(key) ?? { count: 0, expires: Date.now() + 60000 };
+      pairAttempts.set(key, attempt);
+      if (++attempt.count > 10 || pairAttempts.size > 10000) { await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'Too many code attempts. Wait one minute and try again.' }); return; }
+      const paired = store.pair(start.code ?? start.token!, String(m.chat.id), key);
       await telegram.call('sendMessage', { chat_id: m.chat.id, text: paired ? 'AethraLive paired. Activity will appear here. Use /revoke to disconnect all your devices.' : 'Pairing expired or already used. Generate a new QR code on your laptop.' });
     } else if (text === '/revoke') {
       store.revokeUser(String(m.from.id));
       await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'All your AethraLive devices have been revoked.' });
     } else if (text === '/start' || text === '/help') {
-      await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'Run npx aethralive on your laptop and scan its pairing QR code.' });
+      await telegram.call('sendMessage', { chat_id: m.chat.id, text: pairingHelp });
     }
   }
   const recentPairs = new Map<string, { count: number; expires: number }>();

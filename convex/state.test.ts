@@ -5,6 +5,45 @@ import schema from "./schema";
 import { internal } from "./_generated/api";
 
 const modules = import.meta.glob("./**/*.ts");
+
+test('typed code pairing, repeated Start, revoke and fresh pairing preserve user isolation', async () => {
+  const t = convexTest(schema, modules);
+  process.env.TELEGRAM_BOT_USERNAME = 'test_bot'; process.env.TELEGRAM_BOT_TOKEN = 'test-token'; process.env.TELEGRAM_WEBHOOK_SECRET = 'webhook-secret';
+  const replies: any[] = [];
+  vi.stubGlobal('fetch', async (_url: string, init: any) => { replies.push(JSON.parse(init.body)); return new Response(JSON.stringify({ ok: true, result: { message_id: replies.length } })); });
+  let update = 500;
+  const send = async (user: number, text: string) => {
+    const response = await t.fetch('/telegram/webhook', { method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'webhook-secret' }, body: JSON.stringify({ update_id: ++update, message: { from: { id: user }, chat: { id: user, type: 'private' }, text } }) });
+    expect(response.status).toBe(200); return replies.at(-1)?.text as string;
+  };
+  const pair = async () => await (await t.fetch('/pairings', { method: 'POST', body: JSON.stringify({ name: 'Laptop' }) })).json() as any;
+  const poll = async (credential: string) => await t.fetch('/commands/poll', { method: 'POST', headers: { authorization: `Bearer ${credential}` }, body: JSON.stringify({ agent: 'opencode', session: 'saved', controls: true }) });
+  expect(await send(1, '/start')).toContain('AL-');
+  const first = await pair(); expect(first.code).toMatch(/^AL-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+  expect(await send(1, first.code.toLowerCase())).toContain('paired');
+  expect(await send(1, '/start ' + first.token)).toContain('already connected');
+  expect(await send(2, first.code)).toContain('unavailable');
+  expect(await send(1, '/start')).toContain('paired, but');
+  expect((await poll(first.credential)).status).toBe(200);
+  expect(await send(1, '/start')).toContain('Connected.');
+  expect(await send(2, 'task')).toContain('No active connection');
+  await send(1, '/revoke'); expect((await poll(first.credential)).status).toBe(401);
+  expect((await t.fetch('/pairings/status', { headers: { authorization: `Bearer ${first.poll}` } })).status).toBe(410);
+  expect(await send(1, first.code)).toContain('revoked');
+  const second = await pair(); expect(await send(1, '/pair ' + second.code)).toContain('paired');
+  await poll(second.credential);
+  expect(await send(1, 'continue working')).toContain('queued');
+  expect(await (await poll(second.credential)).json()).toMatchObject({ text: 'continue working' });
+  expect((await poll(first.credential)).status).toBe(401);
+});
+
+test('pairing code attempts are rate limited and expire without revealing another owner', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  await t.mutation(internal.state.limitedPair, { tokenHash: 'token', codeHash: 'code', pollHash: 'poll', credentialHash: 'credential', name: 'Laptop', now, expires: now + 1000 });
+  for (let i = 0; i < 10; i++) expect(await t.mutation(internal.state.consumePairUpdate, { updateId: i, tokenHash: 'wrong', code: true, user: '1', chat: '1', now })).toBe('invalid');
+  expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 11, tokenHash: 'code', code: true, user: '1', chat: '1', now })).toBe('limited');
+  expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 12, tokenHash: 'code', code: true, user: '2', chat: '2', now: now + 2000 })).toBe('invalid');
+});
 afterEach(() => { vi.unstubAllGlobals(); delete process.env.TELEGRAM_BOT_TOKEN; delete process.env.TELEGRAM_WEBHOOK_SECRET; delete process.env.TELEGRAM_BOT_USERNAME; });
 
 describe("relay pairing state", () => {

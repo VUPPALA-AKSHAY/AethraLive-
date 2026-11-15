@@ -1,6 +1,7 @@
 import { httpRouter } from "convex/server";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { pairingCode, normalizeCode, pairingInput, pairingHelp } from "../src/pairing";
 
 const http = httpRouter();
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -42,9 +43,10 @@ http.route({ path: "/pairings", method: "POST", handler: httpAction(async (ctx, 
   try { body = await smallJson(req); } catch { return json(400, { error: "Invalid JSON." }); }
   if (typeof body?.name !== "string" || !body.name.trim()) return json(400, { error: "Device name required." });
   const token = secret(), poll = secret(), credential = secret(), now = Date.now(), expires = now + 600000;
-  const ok = await ctx.runMutation(internal.state.limitedPair, { tokenHash: await digest(token), pollHash: await digest(poll), credentialHash: await digest(credential), name: body.name.slice(0, 100), now, expires });
+  const code = pairingCode(crypto.getRandomValues(new Uint8Array(12)));
+  const ok = await ctx.runMutation(internal.state.limitedPair, { tokenHash: await digest(token), codeHash: await digest(normalizeCode(code)!), pollHash: await digest(poll), credentialHash: await digest(credential), name: body.name.slice(0, 100), now, expires });
   if (!ok) return json(429, { error: "Too many pairing attempts.", retryAfter: 60 });
-  return json(201, { token, poll, credential, expires, url: `https://t.me/${username}?start=${token}` });
+  return json(201, { token, code, poll, credential, expires, url: `https://t.me/${username}?start=${token}` });
 }) });
 
 http.route({ path: "/pairings/status", method: "GET", handler: httpAction(async (ctx, req) => {
@@ -182,18 +184,21 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   try { update = await smallJson(req, 65536); } catch { return json(400, { error: "Invalid JSON." }); }
   const m = update?.message;
   if (!m || m.chat?.type !== "private" || !m.from || m.from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== m.from.id) return json(200, { ok: true });
-  const text = String(m.text ?? ""), match = /^\/start(?:@\w+)? ([A-Za-z0-9_-]{43})$/.exec(text);
+  const text = String(m.text ?? "").trim().replace(/^\/(start|help|revoke)@\w+(?=\s|$)/i, '/$1'), match = pairingInput(text);
   if (!Number.isSafeInteger(update.update_id)) return json(400, { error: "Invalid update." });
   let reply: string | undefined;
   if (match) {
-    const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match[1]), chat: String(m.chat.id), user: String(m.from.id), now: Date.now() });
+    const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match.code ?? match.token!), code: Boolean(match.code), chat: String(m.chat.id), user: String(m.from.id), now: Date.now() });
     if (paired === "duplicate") return json(200, { ok: true });
-    reply = paired === "paired" ? "AethraLive paired. Activity will appear here, and your agent's chats continue where you left off. Use /revoke to disconnect all your devices." : "Pairing expired or already used. Generate a new QR code on your laptop.";
+    reply = paired === 'paired' ? 'AethraLive paired. Your laptop will now connect to your saved session (or choose a recent chat on first use). Keep the terminal open and wait for "Streaming", then send your task. You only need to pair once.'
+      : paired === 'already' ? 'This code already connected your laptop to this Telegram account. Keep npx aethralive running; send /start to check connection status.'
+      : paired === 'limited' ? 'Too many code attempts. Wait one minute and try the code shown on your laptop.'
+      : 'This code is expired, revoked, or unavailable. Use the latest code shown in your running laptop terminal. If it has stopped, run npx aethralive again.';
   } else if (text === "/revoke") {
     const revoked = await ctx.runMutation(internal.state.revokeUserUpdate, { updateId: update.update_id, user: String(m.from.id) });
     if (!revoked) return json(200, { ok: true });
     reply = "All your AethraLive devices have been revoked. Any active Ghost Mode session restores the laptop's original power settings automatically within seconds.";
-  } else if (text === "/start" || text === "/help") reply = "Run this on your laptop terminal:\nnpx aethralive\nThen scan the QR code shown there (or tap its pairing link in this chat). Your Telegram chat and your agent's chats continue where you left off. Use /devices to select an active device.";
+  } else if (/^\/(?:pair|start)\s|^AL-/i.test(text)) reply = 'The pairing code was not recognized. Copy the complete AL- code from your laptop.\n' + pairingHelp;
   else if (text) {
     reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(m.from.id), chat: String(m.chat.id), text, now: Date.now() }) ?? undefined;
   }
