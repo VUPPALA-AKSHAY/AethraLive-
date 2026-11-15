@@ -142,6 +142,18 @@ describe("relay pairing state", () => {
     expect(results.filter(Boolean)).toHaveLength(1);
   });
 
+  test("replayed revoke cannot revoke a device paired afterward", async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    await t.mutation(internal.state.createPair, { tokenHash: "old", pollHash: "p1", credentialHash: "c1", name: "old", expires: now + 10000 });
+    expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 1, tokenHash: "old", chat: "1", user: "1", now })).toBe("paired");
+    expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 1, tokenHash: "old", chat: "1", user: "1", now })).toBe("duplicate");
+    expect(await t.mutation(internal.state.revokeUserUpdate, { updateId: 2, user: "1" })).toBe(true);
+    await t.mutation(internal.state.createPair, { tokenHash: "new", pollHash: "p2", credentialHash: "c2", name: "new", expires: now + 10000 });
+    expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 3, tokenHash: "new", chat: "1", user: "1", now })).toBe("paired");
+    expect(await t.mutation(internal.state.revokeUserUpdate, { updateId: 2, user: "1" })).toBe(false);
+    expect(await t.query(internal.state.device, { credentialHash: "c2" })).not.toBeNull();
+  });
+
   test("Telegram 429 does not acknowledge activity and a retry can succeed", async () => {
     const t = convexTest(schema, modules), now = Date.now();
     const raw = "a".repeat(43);

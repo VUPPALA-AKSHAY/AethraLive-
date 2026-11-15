@@ -176,15 +176,18 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   const m = update?.message;
   if (!m || m.chat?.type !== "private" || !m.from || m.from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== m.from.id) return json(200, { ok: true });
   const text = String(m.text ?? ""), match = /^\/start(?:@\w+)? ([A-Za-z0-9_-]{43})$/.exec(text);
+  if (!Number.isSafeInteger(update.update_id)) return json(400, { error: "Invalid update." });
   let reply: string | undefined;
   if (match) {
-    const paired = await ctx.runMutation(internal.state.consumePair, { tokenHash: await digest(match[1]), chat: String(m.chat.id), user: String(m.from.id), now: Date.now() });
-    reply = paired ? "AethraLive paired. Activity will appear here. Use /revoke to disconnect all your devices." : "Pairing expired or already used. Generate a new QR code on your laptop.";
+    const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match[1]), chat: String(m.chat.id), user: String(m.from.id), now: Date.now() });
+    if (paired === "duplicate") return json(200, { ok: true });
+    reply = paired === "paired" ? "AethraLive paired. Activity will appear here. Use /revoke to disconnect all your devices." : "Pairing expired or already used. Generate a new QR code on your laptop.";
   } else if (text === "/revoke") {
-    await ctx.runMutation(internal.state.revokeUser, { user: String(m.from.id) });
+    const revoked = await ctx.runMutation(internal.state.revokeUserUpdate, { updateId: update.update_id, user: String(m.from.id) });
+    if (!revoked) return json(200, { ok: true });
     reply = "All your AethraLive devices have been revoked.";
   } else if (text === "/start" || text === "/help") reply = "Run npx aethralive on your laptop and scan its pairing QR code. Use /devices to select an active device.";
-  else if (text && Number.isSafeInteger(update.update_id)) {
+  else if (text) {
     reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(m.from.id), chat: String(m.chat.id), text, now: Date.now() }) ?? undefined;
   }
   if (reply) {

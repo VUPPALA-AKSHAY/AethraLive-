@@ -48,6 +48,30 @@ export const revokeUser = internalMutation({
   },
 });
 
+export const consumePairUpdate = internalMutation({
+  args: { updateId: v.number(), tokenHash: v.string(), chat: v.string(), user: v.string(), now: v.number() },
+  handler: async (ctx, args) => {
+    if (await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique()) return "duplicate" as const;
+    await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
+    const pair = await ctx.db.query("pairings").withIndex("by_token", q => q.eq("tokenHash", args.tokenHash)).unique();
+    if (!pair || pair.device || pair.expires < args.now) return "invalid" as const;
+    const device = await ctx.db.insert("devices", { credentialHash: pair.credentialHash, chat: args.chat, user: args.user, name: pair.name, revoked: false });
+    await ctx.db.patch(pair._id, { device });
+    return "paired" as const;
+  },
+});
+
+export const revokeUserUpdate = internalMutation({
+  args: { updateId: v.number(), user: v.string() },
+  handler: async (ctx, args) => {
+    if (await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique()) return false;
+    await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
+    const devices = await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect();
+    for (const device of devices) await ctx.db.patch(device._id, { revoked: true });
+    return true;
+  },
+});
+
 export const setEpoch = internalMutation({
   args: { id: v.id("devices"), epoch: v.number() },
   handler: async (ctx, args) => {
