@@ -48,9 +48,9 @@ Date: Nov 16 2026 · Status markers: `[ ]` pending · `[~]` in progress · `[x]`
 ## Track E — docs + ship (after tests green, user confirms)
 - [x] **E1.** README: Ghost Mode section (what changes, recovery agent, heat warning, "never in a bag")
 - [x] **E2.** Verify real powercfg GUID parse on this machine (read-only query, no changes)
-- [ ] **E3.** Commit + push to `main` — ONLY after user says yes
-- [ ] **E4.** `npm version patch` + publish 0.4.0 — ONLY after user approves in browser/2FA
-- [ ] **E5.** `npx convex deploy` production — after tests
+- [x] **E3.** Commit + push to `main` — ONLY after user says yes
+- [x] **E4.** `npm version patch` + publish 0.3.1 — ONLY after user approves in browser/2FA
+- [x] **E5.** `npx convex deploy` production — after tests
 
 ## Parallel plan
 ```
