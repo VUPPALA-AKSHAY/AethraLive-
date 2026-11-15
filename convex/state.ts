@@ -1,6 +1,21 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
 
+// CLI administrator-only migration. Device credentials stay hashed.
+export const importDevice = internalMutation({
+  args: { credentialHash: v.string(), chat: v.string(), user: v.string(), name: v.string(), revoked: v.boolean() },
+  handler: async (ctx, args) => {
+    if (!/^[a-f0-9]{64}$/.test(args.credentialHash) || !/^[0-9]+$/.test(args.user) || args.chat !== args.user || args.name.length > 100) throw new Error("Invalid device migration.");
+    const old = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
+    if (old) {
+      if (old.chat !== args.chat || old.user !== args.user) throw new Error("Device ownership mismatch.");
+      if (args.revoked && !old.revoked) await ctx.db.patch(old._id, { revoked: true });
+      return old._id;
+    }
+    return await ctx.db.insert("devices", args);
+  },
+});
+
 // These functions are internal: public callers may only access the validated HTTP API.
 export const createPair = internalMutation({
   args: { tokenHash: v.string(), pollHash: v.string(), credentialHash: v.string(), name: v.string(), expires: v.number() },

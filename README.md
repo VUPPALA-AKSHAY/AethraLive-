@@ -1,8 +1,22 @@
 # AethraLive
 
-Actual coding-agent activity in your private Telegram chat: readable streaming replies, expandable thoughts and tool cards, full output attachments, and automatic pause when a run stops. No AI summaries and no remote agent control.
+Actual coding-agent activity in your private Telegram chat: readable streaming replies, expandable thoughts and tool cards, full output attachments, and automatic pause when a run stops. Send the next task from Telegram to your selected OpenCode session. Activity is forwarded without AI summaries.
 
-Formerly CodeRemote. The bot is [@AethraLiveBot](https://t.me/AethraLiveBot); its username is discovered from the relay token. The CLI is published as [`aethralive`](https://www.npmjs.com/package/aethralive) (`0.2.0`). The shared relay still needs to be hosted by the relay owner.
+Formerly CodeRemote. All users share [@AethraLiveBot](https://t.me/AethraLiveBot), with separate private pairings. The shared relay is hosted on Convex at `https://standing-armadillo-358.convex.site`. The CLI is published as [`aethralive`](https://www.npmjs.com/package/aethralive).
+
+## Start using AethraLive
+
+Requires Node.js 24+ and an existing supported coding agent. Run:
+
+```powershell
+npx.cmd aethralive
+```
+
+Scan the QR code or open the pairing link, tap **Start** in Telegram, then select your OpenCode session. Keep the watcher and OpenCode running. Send a message in Telegram to queue the next task in that same session; its activity streams back here. With multiple active devices, send `/devices` and choose one with `/use <device-id>`. End users do not need a bot token, a separate bot, a server, or a relay URL.
+
+For a global installation, use `npm.cmd install --global aethralive`, then `aethralive`. Codex and JSONL currently support viewing activity only; Telegram task submission is implemented for OpenCode.
+
+Existing installations retain their saved relay. If you intentionally want to move an older local pairing to the shared bot, stop its watcher, run `aethralive unpair`, then pair again with `aethralive connect`. A self-hosted relay remains supported through `--relay`.
 
 ## Run locally (relay owner only)
 
@@ -31,7 +45,7 @@ On first run, the terminal shows a unique QR code, a clickable Telegram pairing 
 
 Use `npm.cmd start -- connect` (or `aethralive connect` after installation) to pair by itself without an agent installed/running. Already-paired installations show their bot link and keep their existing pairing; no fresh QR is required. Installation does not launch a hidden postinstall process: users explicitly run `npx aethralive` or the installed `aethralive` command.
 
-For public distribution, deploy this one shared relay behind HTTPS and give users its URL. During development it defaults to `http://127.0.0.1:8787`, which is reachable only from the same computer. Other users must supply your hosted address with `--relay` or `AETHRALIVE_RELAY`. End users do not need BotFather, a bot token, or a second relay.
+The published CLI defaults to the shared Convex relay. When testing a local owner relay, select it explicitly with `--relay http://127.0.0.1:8787` or `AETHRALIVE_RELAY`. End users do not need BotFather, a bot token, or a second relay.
 
 The relay holds the bot token and determines the recipient from the authenticated device. Each user's chat is isolated. Run only one relay/update receiver for a bot.
 
@@ -41,7 +55,7 @@ End users only need Node.js and the published package:
 
 ```powershell
 npm.cmd install --global aethralive
-aethralive connect --relay https://YOUR-HOSTED-RELAY
+aethralive connect
 ```
 
 The command prints a QR code and pairing link. Scan it with Telegram and tap **Start**. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.

@@ -42,9 +42,10 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 
 ## Security rules
 
+Owner preference recorded 2026-11-15: use the existing `TELEGRAM_BOT_TOKEN` in local `.env` for deployment. The owner explicitly authorized its continued use and asked not to repeat token-rotation reminders. Keep its value private and outside source control and packages.
+
 - Never commit `.env`, Telegram tokens, npm tokens, Convex deploy keys, or GitHub credentials.
 - Do not paste secrets into chat.
-- Rotate the Telegram bot token through BotFather if exposed.
 - Keep the GitHub repository private unless public source distribution is intentional.
 - Review `npm pack --dry-run` before every npm publish.
 
@@ -81,4 +82,4 @@ The CLI requests a pairing, displays a QR and polls with a separate bearer crede
 
 Text is batched mechanically, without summarizing, and continues into new messages at 3,600 UTF-16 units. Telegram may rate-limit sends or edits, so the watcher retries. Events are journaled locally and delivery is at least once: a crash after Telegram accepts a message but before its receipt is saved can produce a duplicate. Interruptions suppress stale pending presentation while preserving pairing. Telegram and the relay necessarily receive the activity text; avoid sending sensitive project contents if this is unacceptable. No automatic journal-retention policy is implemented.
 
-The bot token was previously exposed in conversation. Rotate it using BotFather and update the relay secret before public deployment; do not record either token in these documents. OpenCode discovery observes an existing service and does not require modifying the user's OpenCode configuration. Other agents require an implemented adapter or a compatible JSONL producer.
+OpenCode discovery observes an existing service and does not require modifying the user's OpenCode configuration. Other agents require an implemented adapter or a compatible JSONL producer.

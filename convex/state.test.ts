@@ -8,6 +8,16 @@ const modules = import.meta.glob("./**/*.ts");
 afterEach(() => { vi.unstubAllGlobals(); delete process.env.TELEGRAM_BOT_TOKEN; delete process.env.TELEGRAM_WEBHOOK_SECRET; delete process.env.TELEGRAM_BOT_USERNAME; });
 
 describe("relay pairing state", () => {
+  test("administrator migration preserves ownership and never reactivates a revoked device", async () => {
+    const t = convexTest(schema, modules);
+    const args = { credentialHash: "a".repeat(64), user: "1", chat: "1", name: "laptop", revoked: false };
+    const id = await t.mutation(internal.state.importDevice, args);
+    expect(await t.mutation(internal.state.importDevice, args)).toBe(id);
+    await t.mutation(internal.state.revokeDevice, { id });
+    await t.mutation(internal.state.importDevice, args);
+    expect(await t.query(internal.state.device, { credentialHash: args.credentialHash })).toBeNull();
+    await expect(t.mutation(internal.state.importDevice, { ...args, user: "2", chat: "2" })).rejects.toThrow("ownership");
+  });
   test("one-time pairing, device isolation, revocation and epochs", async () => {
     const t = convexTest(schema, modules);
     const now = Date.now();

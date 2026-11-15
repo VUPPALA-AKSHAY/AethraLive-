@@ -81,7 +81,7 @@ async function main() {
       catch (error) { if (error instanceof ApiError && error.status === 401) { unlinkSync(configPath); config = undefined; } else throw error; }
     }
     if (!config) {
-      const relay = secureRelay(values.relay ?? process.env.AETHRALIVE_RELAY ?? 'http://127.0.0.1:8787');
+      const relay = secureRelay(values.relay ?? process.env.AETHRALIVE_RELAY ?? 'https://standing-armadillo-358.convex.site');
       const pairing = await request(relay, '/pairings', 'POST', undefined, { name: values.name ?? hostname() }, abort.signal);
       const qrPath = join(directory, 'pairing.png');
       await QRCode.toFile(qrPath, pairing.url, { width: 360, margin: 2 });
