@@ -186,7 +186,7 @@ export const telegramCommand = internalMutation({
     }
     if (args.text.startsWith("/")) {
       const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
-      const device = selection ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
+      const device = selection && paired.some(d => d._id === selection.device) ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
       if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a command." : offline;
       if (device.controls !== true) return `${device.name} is running an older aethralive without remote commands. On the laptop run: npm install -g aethralive@latest, then start it again.`;
       const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
@@ -196,7 +196,7 @@ export const telegramCommand = internalMutation({
     }
     if (!args.text.trim() || args.text.length > 4000) return "Task must contain 1–4000 characters.";
     const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
-    const device = selection ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
+    const device = selection && paired.some(d => d._id === selection.device) ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
     if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a task." : offline;
     const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
     if (pending.length >= 10) return "The device task queue is full. Try again later.";

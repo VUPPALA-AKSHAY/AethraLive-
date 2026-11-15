@@ -44,6 +44,17 @@ test('pairing code attempts are rate limited and expire without revealing anothe
   expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 11, tokenHash: 'code', code: true, user: '1', chat: '1', now })).toBe('limited');
   expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 12, tokenHash: 'code', code: true, user: '2', chat: '2', now: now + 2000 })).toBe('invalid');
 });
+
+test('a revoked saved device selection falls back to the only active owned device', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  const old = await t.mutation(internal.state.importDevice, { credentialHash: 'a'.repeat(64), user: '1', chat: '1', name: 'Old', revoked: true });
+  await t.run(async ctx => { await ctx.db.insert('selections', { user: '1', device: old }); });
+  await t.mutation(internal.state.importDevice, { credentialHash: 'b'.repeat(64), user: '1', chat: '1', name: 'New', revoked: false });
+  await t.mutation(internal.state.takeCommand, { credentialHash: 'b'.repeat(64), agent: 'opencode', session: 'saved', now, controls: true });
+  expect(await t.mutation(internal.state.telegramCommand, { updateId: 1, user: '1', chat: '1', text: 'Task', now })).toContain('queued');
+  expect(await t.mutation(internal.state.telegramCommand, { updateId: 2, user: '1', chat: '1', text: '/menu', now })).toContain('queued');
+  expect(await t.mutation(internal.state.telegramCommand, { updateId: 3, user: '2', chat: '2', text: 'Task', now })).toContain('No active connection');
+});
 afterEach(() => { vi.unstubAllGlobals(); delete process.env.TELEGRAM_BOT_TOKEN; delete process.env.TELEGRAM_WEBHOOK_SECRET; delete process.env.TELEGRAM_BOT_USERNAME; });
 
 describe("relay pairing state", () => {

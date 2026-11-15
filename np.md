@@ -55,6 +55,8 @@ npm view aethralive dist-tags --json
 
 ## User installation
 
+Publication record (2026-11-16): npm accepted `aethralive@0.3.4` after browser/2FA authorization, exiting successfully with `+ aethralive@0.3.4`. Public registry propagation is checked separately; initial checks still showed latest 0.3.3. The hosted Convex relay was deployed with code-pairing support and stale revoked-device selection recovery. Automated validation: 39 Node tests and 16 Convex tests, zero runtime dependency advisories, and 57 allowed package files without local credentials/state. The real laptop watcher was restarted and its production heartbeat verified. No synthetic agent task was submitted.
+
 Release 0.3.4 fixes QR/code onboarding and reconnects. For the shared hosted bot, users run `npx aethralive@latest`; no relay URL or token is required. A bare `npx aethralive` inside this source repository can resolve the local package, so source users must build after pulling changes. `npm start` loads `.env` whereas `npx aethralive` uses shell environment variables; keep `--home`/`AETHRALIVE_HOME` consistent to reuse the same pairing and session. The CLI prints a new QR/code only when unpaired or revoked; an already paired installation resumes automatically. A fresh pairing preserves the previous saved session but creates fresh credentials and a fresh local delivery journal.
 
 ```powershell
