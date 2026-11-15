@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { hostname, homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import QRCode from 'qrcode';
+import { Journal, readJson, saveJson } from './local.js';
+import { agentAdapter, AGENTS } from './agents.js';
+import { LiveQueue } from './lifecycle.js';
+import type { Action } from './protocol.js';
+
+type Config = { relay: string; credential: string; device: string; journal: string; session?: string; agent?: string; botUrl?: string };
+class ApiError extends Error { constructor(public status: number, message: string, public retryAfter = 1) { super(message); } }
+function secureRelay(value: string) {
+  const url = new URL(value);
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/') throw new Error('Relay must be an origin URL without credentials, query, or path.');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw new Error('Remote relays must use HTTPS.');
+  return url.origin;
+}
+async function request(relay: string, path: string, method = 'GET', credential?: string, body?: unknown, signal?: AbortSignal) {
+  const response = await fetch(relay + path, { method, headers: { ...(credential ? { authorization: `Bearer ${credential}` } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(55_000)]) : AbortSignal.timeout(55_000) });
+  const result = await response.json() as any;
+  if (!response.ok) throw new ApiError(response.status, result.error ?? 'Relay request failed.', result.retryAfter ?? 1);
+  return result;
+}
+async function main() {
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+    relay: { type: 'string' }, session: { type: 'string' }, 'opencode-url': { type: 'string' }, agent: { type: 'string' }, events: { type: 'string' }, name: { type: 'string' }, home: { type: 'string' }, help: { type: 'boolean' },
+  } });
+  if (values.help) { console.log('aethralive [connect|status|stop|unpair|agents] [--agent opencode|codex|jsonl] [--events FILE] [--relay URL] [--session ID] [--home DIR]\nRun without a command to pair first, then stream. Use connect to pair without an agent. Node.js 24+ required.'); return; }
+  const command = positionals[0] ?? 'watch';
+  if (command === 'agents') { console.log(AGENTS.join('\n')); return; }
+  if (!['watch', 'connect', 'status', 'stop', 'unpair'].includes(command)) throw new Error(`Unknown command: ${command}`);
+  const directory = resolve(values.home ?? process.env.AETHRALIVE_HOME ?? join(homedir(), '.aethralive'));
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const configPath = join(directory, 'config.json'), lockPath = join(directory, 'watcher.json');
+  let config = readJson<Config | undefined>(configPath, undefined);
+  let lock = readJson<{ pid: number; instance: string } | undefined>(lockPath, undefined);
+  let running = false;
+  if (lock) { try { process.kill(lock.pid, 0); running = true; } catch (error: any) { running = error.code === 'EPERM'; } }
+  if (command === 'status') {
+    let pending = 0;
+    if (config) {
+      const journalDir = join(directory, config.journal), eventPath = join(journalDir, 'events.jsonl');
+      const count = existsSync(eventPath) ? readFileSync(eventPath, 'utf8').split('\n').length - 1 : 0;
+      pending = count - readJson(join(journalDir, 'checkpoint.json'), { next: 0 }).next;
+    }
+    console.log(JSON.stringify({ paired: Boolean(config), running, session: config?.session, pending }, null, 2)); return;
+  }
+  if (command === 'stop') {
+    if (running) { writeFileSync(join(directory, `stop-${lock!.instance}`), 'stop'); console.log('Stop requested.'); }
+    else console.log('No watcher is running.'); return;
+  }
+  if (command === 'connect' && running) {
+    if (!config) throw new Error('Pairing is already waiting in the original terminal. Use its QR code or link.');
+    const device = await request(config.relay, '/device', 'GET', config.credential);
+    console.log(`Already connected to Telegram. Your watcher keeps running.\n${device.botUrl ?? config.botUrl ?? 'Open your paired bot in Telegram.'}`);
+    return;
+  }
+  if (running) throw new Error('A watcher is already running. Use aethralive stop first.');
+  if (lock) unlinkSync(lockPath);
+  if (command === 'unpair') {
+    if (config) { await request(config.relay, '/device', 'DELETE', config.credential).catch(error => { if (!(error instanceof ApiError && error.status === 401)) throw error; }); unlinkSync(configPath); }
+    console.log('Unpaired. Local activity history remains on this laptop.'); return;
+  }
+  const instance = randomUUID();
+  const fd = openSync(lockPath, 'wx', 0o600); writeFileSync(fd, JSON.stringify({ pid: process.pid, instance })); closeSync(fd);
+  const stopPath = join(directory, `stop-${instance}`);
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  const timer = setInterval(() => { if (existsSync(stopPath)) stop(); }, 250);
+  try {
+    if (config && values.relay && secureRelay(values.relay) !== config.relay) throw new Error('Unpair before switching relays.');
+    if (config) {
+      try { const device = await request(config.relay, '/device', 'GET', config.credential, undefined, abort.signal); config.botUrl = device.botUrl ?? config.botUrl; }
+      catch (error) { if (error instanceof ApiError && error.status === 401) { unlinkSync(configPath); config = undefined; } else throw error; }
+    }
+    if (!config) {
+      const relay = secureRelay(values.relay ?? process.env.AETHRALIVE_RELAY ?? 'http://127.0.0.1:8787');
+      const pairing = await request(relay, '/pairings', 'POST', undefined, { name: values.name ?? hostname() }, abort.signal);
+      const qrPath = join(directory, 'pairing.png');
+      await QRCode.toFile(qrPath, pairing.url, { width: 360, margin: 2 });
+      console.log('\nConnect AethraLive to Telegram\n');
+      console.log(await QRCode.toString(pairing.url, { type: 'terminal', small: true }));
+      console.log(`Scan the QR above, or open this Telegram link:\n${pairing.url}\n\nQR image: ${qrPath}\nTap Start in Telegram to finish. This code expires in 10 minutes.\nIf the link does not open, find the bot in Telegram and send:\n/start ${pairing.token}`);
+      while (!abort.signal.aborted) {
+        const result = await request(relay, '/pairings/status', 'GET', pairing.poll, undefined, abort.signal);
+        if (result.paired) {
+          const bot = new URL(pairing.url); bot.search = '';
+          config = { relay, credential: pairing.credential, device: result.device, journal: `history-${randomUUID()}`, botUrl: bot.toString() };
+          saveJson(configPath, config);
+          if (existsSync(qrPath)) unlinkSync(qrPath);
+          console.log('Telegram connected successfully.'); break;
+        }
+        await delay(1000, undefined, { signal: abort.signal });
+      }
+    }
+    if (!config || abort.signal.aborted) return;
+    if (command === 'connect') {
+      console.log(`Connected to Telegram.\n${config.botUrl ?? 'Open your paired bot in Telegram.'}\nRun aethralive when your agent is ready to start monitoring.`);
+      return;
+    }
+    const agent = values.agent ?? config.agent ?? 'opencode';
+    const adapter = await agentAdapter(agent, { url: values['opencode-url'], events: values.events, session: values.session });
+    const sessions = await adapter.sessions();
+    let session = values.session;
+    if (session && !sessions.some(s => s.id === session)) throw new Error(`Selected session was not found for ${agent}.`);
+    if (!session) {
+      if (!sessions.length) throw new Error(`No ${agent} sessions found. Start your agent first; Telegram pairing has been saved.`);
+      if (sessions.length === 1) session = sessions[0].id;
+      else {
+        if (!process.stdin.isTTY) throw new Error('Multiple sessions found. Pass --session ID. Telegram pairing has been saved.');
+        sessions.forEach((s, i) => console.log(`${i + 1}. ${s.name} (${s.id})`));
+        const input = createInterface({ input: process.stdin, output: process.stdout });
+        try { const answer = await input.question('Session number: ', { signal: abort.signal }); session = sessions[Number(answer) - 1]?.id; } finally { input.close(); }
+        if (!session) throw new Error('Invalid session selection.');
+      }
+    }
+    const active = config;
+    active.session = session; active.agent = agent; saveJson(configPath, active);
+    const journal = new Journal(join(directory, active.journal));
+    const live = new LiveQueue(journal, session!);
+    let syncedEpoch: number | undefined;
+    const syncEpoch = async () => { const epoch = live.epoch; if (syncedEpoch === epoch) return; await request(active.relay, '/stream', 'POST', active.credential, { epoch }, abort.signal); syncedEpoch = epoch; };
+    await syncEpoch();
+    live.receive({ type: 'activity', created: Date.now(), activity: { agent: agent === 'opencode' ? 'OpenCode' : agent === 'codex' ? 'Codex' : 'External agent', session: session!, kind: 'status', id: 'connected', state: 'Connected' } });
+    console.log(`Streaming ${session}. Press Ctrl+C to stop. Activity remains queued locally during relay outages.`);
+    let fatal: unknown;
+    const delivery = (async () => {
+      while (!abort.signal.aborted) {
+        try {
+          const generation = live.epoch, turn = live.controller.signal;
+          await syncEpoch();
+          try {
+            await journal.drain((action: Action) => request(active.relay, '/activity', 'POST', active.credential, { ...action, epoch: generation }, AbortSignal.any([abort.signal, turn])), AbortSignal.any([abort.signal, turn]));
+          } catch (error) { if (!turn.aborted) throw error; }
+          await delay(50, undefined, { signal: abort.signal });
+        } catch (error) {
+          if (abort.signal.aborted) return;
+          if (error instanceof ApiError && [400, 401, 403, 409, 413].includes(error.status)) { fatal = error; stop(); return; }
+          console.error('Delivery delayed; original activity is retained locally.');
+          await delay(error instanceof ApiError ? Math.max(1000, error.retryAfter * 1000) : 2000, undefined, { signal: abort.signal }).catch(() => {});
+        }
+      }
+    })();
+    try {
+      for await (const event of adapter.watch(session!, abort.signal)) {
+        if (live.receive(event)) void syncEpoch().catch(() => {});
+      }
+    }
+    finally { stop(); await delivery; }
+    if (fatal) throw fatal;
+    console.log(`Stopped. ${journal.pending} source events pending delivery.`);
+  } finally {
+    clearInterval(timer); process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+    if (existsSync(lockPath)) unlinkSync(lockPath);
+    if (existsSync(stopPath)) unlinkSync(stopPath);
+    const qrPath = join(directory, 'pairing.png');
+    if (existsSync(qrPath)) unlinkSync(qrPath);
+  }
+}
+main().catch(error => {
+  if (error?.name === 'AbortError') return;
+  console.error(error instanceof ApiError ? error.message : 'AethraLive could not start or continue. Check the relay, OpenCode service, and writable home directory.');
+  // Configuration errors contain no bot credentials and help first-run setup.
+  if (error instanceof Error && !/fetch|https?:|authorization|Bearer/i.test(error.message)) console.error(error.message);
+  process.exitCode = 1;
+});

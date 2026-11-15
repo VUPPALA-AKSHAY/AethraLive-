@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.aethralive/
+.coderemote/
+.taste-skill/
+data/
+*.sqlite*
+*.tgz
+*.log
+run-logs/
+session-*.md

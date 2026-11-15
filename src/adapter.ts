@@ -1,0 +1,73 @@
+import { OpenCode } from '@opencode/client';
+import { Service } from '@opencode/client/service';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { RawEvent } from './protocol.js';
+import { openCodeActivity } from './activity.js';
+
+export interface AgentAdapter {
+  sessions(): Promise<{ id: string; name: string }[]>;
+  watch(session: string, signal: AbortSignal): AsyncIterable<RawEvent>;
+}
+export async function openCodeAdapter(url?: string): Promise<AgentAdapter> {
+  const endpoint = url ? undefined : await Service.discover();
+  if (!url && !endpoint) throw new Error('No running OpenCode service found. Open OpenCode first, or pass --opencode-url for its existing service.');
+  const client = OpenCode.make({ baseUrl: url ?? endpoint!.url, headers: endpoint ? Service.headers(endpoint) :
+    process.env.OPENCODE_TOKEN ? { authorization: `Bearer ${process.env.OPENCODE_TOKEN}` } : undefined });
+  return fromClient(client);
+}
+
+export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'session' | 'event'>): AgentAdapter {
+  const parents = new Map<string, string | undefined>();
+  return {
+    async sessions() {
+      const sessions: { id: string; name: string }[] = [];
+      let cursor: string | undefined;
+      do {
+        const result = await client.session.list({ cursor, limit: 100 });
+        for (const s of result.data) { parents.set(s.id, s.parentID); sessions.push({ id: s.id, name: s.title ?? s.id }); }
+        cursor = result.cursor.next ?? undefined;
+      } while (cursor);
+      return sessions;
+    },
+    async *watch(session, signal) {
+      let disconnected = false;
+      while (!signal.aborted) {
+        try {
+          for await (const event of client.event.subscribe({ signal })) {
+            if (signal.aborted) return;
+            const raw = event as unknown as RawEvent;
+            if (raw.type === 'server.connected') {
+              disconnected = false;
+              if (typeof client.session.get === 'function') {
+                try {
+                  const info = await client.session.get({ sessionID: session }, { signal });
+                  const busy = (info.time.busy ?? 0) > (info.time.idle ?? 0);
+                  yield { type: 'session.status', created: Date.now(), data: { sessionID: session, status: { type: busy ? 'busy' : 'idle' } } };
+                } catch { /* Capture can still proceed; never start or alter the agent. */ }
+              }
+              continue;
+            }
+            if (raw.type === 'session.created' && typeof raw.data?.sessionID === 'string') {
+              parents.set(raw.data.sessionID, typeof raw.data.parentID === 'string' ? raw.data.parentID : undefined);
+            }
+            // Include descendants, but never attribute location-wide events to this session.
+            let id = raw.data?.sessionID;
+            const seen = new Set<string>();
+            while (typeof id === 'string' && !seen.has(id)) {
+              if (id === session) {
+                const activity = openCodeActivity(raw);
+                yield { ...raw, ...(activity ? { activity: { ...activity, root: raw.data?.sessionID === session } } : {}) }; break;
+              }
+              seen.add(id); id = parents.get(id);
+            }
+          }
+        } catch { if (signal.aborted) return; }
+        if (signal.aborted) return;
+        if (!disconnected) yield { type: 'aethralive.capture-gap', created: Date.now(), data: { sessionID: session,
+          notice: 'OpenCode event connection ended. Events during this gap cannot be replayed by the live stream. Reconnecting.' } };
+        disconnected = true;
+        await delay(2000, undefined, { signal }).catch(() => {});
+      }
+    },
+  };
+}
