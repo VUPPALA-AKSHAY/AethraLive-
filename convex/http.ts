@@ -145,7 +145,8 @@ http.route({ path: "/commands/poll", method: "POST", handler: httpAction(async (
   let body: any;
   try { body = await smallJson(req); } catch { return json(400, { error: "Invalid request." }); }
   if (typeof body?.agent !== "string" || body.agent !== "opencode" || typeof body.session !== "string" || !body.session || body.session.length > 200) return json(400, { error: "Unsupported agent or session." });
-  const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, now: Date.now() });
+  if (body?.controls !== undefined && typeof body.controls !== "boolean") return json(400, { error: "Unsupported agent or session." });
+  const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, controls: body.controls, now: Date.now() });
   if (!result.authorized) return json(401, { error: "Device is unpaired or revoked." });
   return json(200, result.text ? { text: result.text, id: result.id } : {});
 }) });
@@ -158,12 +159,16 @@ http.route({ path: "/commands/result", method: "POST", handler: httpAction(async
   if (typeof body?.id !== "string" || typeof body.ok !== "boolean") return json(400, { error: "Invalid result." });
   // Invalid Convex IDs must not expose internal errors.
   let result;
-  try { result = await ctx.runMutation(internal.state.finishCommand, { credentialHash: await digest(token), command: body.id }); }
+  try { result = await ctx.runMutation(internal.state.finishCommand, { credentialHash: await digest(token), command: body.id, ...(typeof body?.text === "string" && body.text.trim() ? { text: body.text.slice(0, 4000) } : {}) }); }
   catch { return json(400, { error: "Invalid result." }); }
   if (!result) return json(404, { error: "Task not found." });
   const bot = process.env.TELEGRAM_BOT_TOKEN;
   if (bot) try {
-    await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: result.chat, text: body.ok ? "Task submitted to the selected OpenCode session." : "Task could not be submitted. Check the OpenCode session and send it again." }), signal: AbortSignal.timeout(30000) });
+    // Control replies are plain text (never HTML) and length-limited at 4000.
+    const text = typeof result.text === "string" && result.text.trim()
+      ? result.text
+      : body.ok ? "Task submitted to the selected OpenCode session." : "Task could not be submitted. Check the OpenCode session and send it again.";
+    await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: result.chat, text, disable_notification: true }), signal: AbortSignal.timeout(30000) });
   } catch { /* No task content or token is logged. */ }
   return json(200, { ok: true });
 }) });

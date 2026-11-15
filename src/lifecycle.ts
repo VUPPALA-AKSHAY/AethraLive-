@@ -8,9 +8,19 @@ export class LiveQueue {
   controller = new AbortController();
   stopped = false;
   private completed = false;
-  constructor(readonly journal: Journal, readonly root: string) {
+  constructor(readonly journal: Journal, public root: string) {
     // Reattachment is live-only. Old content remains on disk, never replays after the user stopped.
     journal.discardPending();
+  }
+  /** Re-roots after /continue or /new. The old generation's undelivered events stay on disk. */
+  switchRoot(next: string) {
+    if (next === this.root) return false;
+    this.root = next;
+    this.controller.abort(); this.controller = new AbortController();
+    this.epoch++;
+    this.journal.discardPending();
+    this.stopped = false; this.completed = false;
+    return true;
   }
   receive(event: RawEvent): boolean {
     const a = activityFor(event);

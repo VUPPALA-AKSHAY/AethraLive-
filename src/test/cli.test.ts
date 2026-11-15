@@ -193,3 +193,47 @@ test('watcher submits a Telegram task to the selected OpenCode session and repor
     if (resolve(directory).startsWith(resolve(tmpdir()) + sep)) rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('watcher routes a /ghost command locally and reports its reply as the task result', { timeout: 20_000 }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aethralive-ghost-'));
+  const home = join(directory, 'home'); mkdirSync(home);
+  let promptCount = 0, reported: any, issued = false;
+  const relay = createServer(async (req, res) => {
+    const path = new URL(req.url!, 'http://localhost').pathname;
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    let value: unknown = { ok: true };
+    if (path === '/device') value = { id: 'device', name: 'test', botUrl: 'https://t.me/test_bot' };
+    if (path === '/commands/poll') { value = issued ? {} : { id: 'ghost-1', text: '/ghost status' }; issued = true; }
+    if (path === '/commands/result') { reported = JSON.parse(raw); value = { ok: true }; }
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value));
+  });
+  let source: ServerResponse | undefined;
+  const opencode = createServer(async (req, res) => {
+    const path = new URL(req.url!, 'http://localhost').pathname;
+    if (path === '/api/session') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ id: 'selected', title: 'test' }], cursor: {} })); }
+    else if (path === '/api/event') { res.writeHead(200, { 'content-type': 'text/event-stream' }); source = res; res.write(`data: ${JSON.stringify({ type: 'server.connected', data: {} })}\n\n`); }
+    else if (path.startsWith('/api/session/selected/prompt')) { promptCount++; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); }
+    else { res.writeHead(404); res.end(); }
+  });
+  relay.listen(0, '127.0.0.1'); opencode.listen(0, '127.0.0.1');
+  await Promise.all([once(relay, 'listening'), once(opencode, 'listening')]);
+  const relayUrl = `http://127.0.0.1:${(relay.address() as any).port}`;
+  const sourceUrl = `http://127.0.0.1:${(opencode.address() as any).port}`;
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ relay: relayUrl, credential: 'x'.repeat(43), device: 'device', journal: 'history' }));
+  let child: ChildProcess | undefined, output = '';
+  try {
+    child = spawn(process.execPath, [cli, '--home', home, '--opencode-url', sourceUrl, '--session', 'selected'], { windowsHide: true });
+    child.stdout!.on('data', chunk => { output += chunk; }); child.stderr!.on('data', chunk => { output += chunk; });
+    await until(() => Boolean(reported) || child!.exitCode !== null, 'ghost result');
+    assert.equal(promptCount, 0, 'ghost commands must never be sent to OpenCode as prompts');
+    assert.equal(reported.id, 'ghost-1');
+    assert.equal(reported.ok, true);
+    assert.match(String(reported.text), /Ghost Mode is OFF/);
+    const exited = once(child, 'exit'); await run(['stop', '--home', home]); await exited;
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await once(child, 'exit').catch(() => {}); }
+    source?.end(); opencode.closeAllConnections(); relay.closeAllConnections();
+    await Promise.all([new Promise<void>(r => opencode.close(() => r())), new Promise<void>(r => relay.close(() => r()))]);
+    if (resolve(directory).startsWith(resolve(tmpdir()) + sep)) rmSync(directory, { recursive: true, force: true });
+  }
+});

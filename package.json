@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "aethralive": "dist/cli.js",
-    "aethralive-relay": "dist/relay-main.js"
+    "aethralive-relay": "dist/relay-main.js",
+    "aethralive-ghost-recovery": "dist/recovery-main.js"
   },
   "files": [
     "dist/*.js",

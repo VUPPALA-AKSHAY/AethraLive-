@@ -152,6 +152,28 @@ describe("relay pairing state", () => {
     expect(results.filter(Boolean)).toHaveLength(1);
   });
 
+  test("slash commands queue only for controls devices, survive session changes and pass reply text back", async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    await t.mutation(internal.state.createPair, { tokenHash: "t", pollHash: "p", credentialHash: "c", name: "laptop", expires: now + 10000 });
+    await t.mutation(internal.state.consumePair, { tokenHash: "t", chat: "1", user: "1", now });
+    await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "s", now });
+    // Without a reported controls flag the device cannot receive slash commands.
+    expect(await t.mutation(internal.state.telegramCommand, { updateId: 1, user: "1", chat: "1", text: "/ghost on", now })).toContain("older aethralive");
+    expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "s", now })).toEqual({ authorized: true });
+    // The watcher advertises controls on poll; then slash commands queue normally.
+    await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "s", now, controls: true });
+    expect(await t.mutation(internal.state.telegramCommand, { updateId: 2, user: "1", chat: "1", text: "/ghost on", now })).toContain("queued");
+    const command: any = await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "different", now });
+    expect(command).toMatchObject({ authorized: true, text: "/ghost on" });
+    expect(await t.mutation(internal.state.finishCommand, { credentialHash: "c", command: command.id, text: "👻 Ghost Mode is ON." })).toMatchObject({ chat: "1", text: "👻 Ghost Mode is ON." });
+    // Plain prompts still cannot cross into a different session: the mismatch poll deleted it.
+    await t.mutation(internal.state.telegramCommand, { updateId: 3, user: "1", chat: "1", text: "Do work", now });
+    expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "unrelated", now })).toEqual({ authorized: true });
+    // Requeued, the plain prompt is delivered to the device's current session.
+    await t.mutation(internal.state.telegramCommand, { updateId: 4, user: "1", chat: "1", text: "Do work", now });
+    expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "unrelated", now })).toMatchObject({ text: "Do work" });
+  });
+
   test("replayed revoke cannot revoke a device paired afterward", async () => {
     const t = convexTest(schema, modules), now = Date.now();
     await t.mutation(internal.state.createPair, { tokenHash: "old", pollHash: "p1", credentialHash: "c1", name: "old", expires: now + 10000 });

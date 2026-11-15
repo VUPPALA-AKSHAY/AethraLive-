@@ -3,11 +3,13 @@ import { Service } from '@opencode/client/service';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { RawEvent } from './protocol.js';
 import { openCodeActivity } from './activity.js';
+import { openCodeControls, type ControlResult } from './controls.js';
 
 export interface AgentAdapter {
   sessions(): Promise<{ id: string; name: string }[]>;
   watch(session: string, signal: AbortSignal, onReady?: () => void): AsyncIterable<RawEvent>;
   prompt?(session: string, text: string, signal: AbortSignal): Promise<void>;
+  control?(session: string, command: string, signal: AbortSignal): Promise<ControlResult>;
 }
 export async function openCodeAdapter(url?: string): Promise<AgentAdapter> {
   const endpoint = url ? undefined : await Service.discover();
@@ -17,9 +19,10 @@ export async function openCodeAdapter(url?: string): Promise<AgentAdapter> {
   return fromClient(client);
 }
 
-export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'session' | 'event'>): AgentAdapter {
+export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'session' | 'event'> & Partial<ReturnType<typeof OpenCode.make>>): AgentAdapter {
   const parents = new Map<string, string | undefined>();
   return {
+    control: openCodeControls(client),
     async prompt(session, text, signal) {
       await client.session.prompt({ sessionID: session, text, delivery: 'queue' }, { signal });
     },

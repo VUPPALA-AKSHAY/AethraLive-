@@ -10,6 +10,8 @@ import QRCode from 'qrcode';
 import { Journal, readJson, saveJson } from './local.js';
 import { agentAdapter, AGENTS } from './agents.js';
 import { LiveQueue } from './lifecycle.js';
+import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
+import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
 import type { Action } from './protocol.js';
 
 type Config = { relay: string; credential: string; device: string; journal: string; session?: string; agent?: string; botUrl?: string };
@@ -34,7 +36,7 @@ async function main() {
   if (values.help) { console.log('aethralive [connect|status|stop|unpair|agents] [--agent opencode|codex|jsonl] [--events FILE] [--relay URL] [--session ID] [--home DIR]\nRun without a command to pair first, then stream. Use connect to pair without an agent. Node.js 24+ required.'); return; }
   const command = positionals[0] ?? 'watch';
   if (command === 'agents') { console.log(AGENTS.join('\n')); return; }
-  if (!['watch', 'connect', 'status', 'stop', 'unpair'].includes(command)) throw new Error(`Unknown command: ${command}`);
+  if (!['watch', 'connect', 'status', 'stop', 'unpair', 'ghost'].includes(command)) throw new Error(`Unknown command: ${command}`);
   const directory = resolve(values.home ?? process.env.AETHRALIVE_HOME ?? join(homedir(), '.aethralive'));
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const configPath = join(directory, 'config.json'), lockPath = join(directory, 'watcher.json');
@@ -54,6 +56,18 @@ async function main() {
   if (command === 'stop') {
     if (running) { writeFileSync(join(directory, `stop-${lock!.instance}`), 'stop'); console.log('Stop requested.'); }
     else console.log('No watcher is running.'); return;
+  }
+  if (command === 'ghost') {
+    const action = (positionals[1] ?? 'status').toLowerCase();
+    if (!['on', 'off', 'status', 'install', 'remove'].includes(action)) throw new Error(`Unknown ghost action: ${action}. Use on, off, status, install or remove.`);
+    if (action === 'install') console.log(await installTasks(directory));
+    else if (action === 'remove') console.log(await removeTasks());
+    else if (action === 'status') console.log(`${await ghostStatus(directory)}\n${await taskStatus()}`);
+    else {
+      const context = { home: directory, pid: running && lock ? lock.pid : process.pid, instance: lock?.instance ?? 'manual' };
+      console.log(action === 'on' ? await ghostOn(directory, context) : await ghostOff(directory));
+    }
+    return;
   }
   if (command === 'connect' && running) {
     if (!config) throw new Error('Pairing is already waiting in the original terminal. Use its QR code or link.');
@@ -134,17 +148,59 @@ async function main() {
     let signalReady!: () => void;
     const observationReady = new Promise<void>(resolve => { signalReady = resolve; });
     abort.signal.addEventListener('abort', signalReady, { once: true });
+    let activeSession = session!, pendingSession: string | undefined;
+    let turn = new AbortController();
+    const watching = (async () => {
+      while (!abort.signal.aborted) {
+        let switched = false;
+        try {
+          for await (const event of adapter.watch(activeSession, AbortSignal.any([abort.signal, turn.signal]), signalReady)) {
+            if (live.receive(event)) void syncEpoch().catch(() => {});
+            if (pendingSession && pendingSession !== activeSession) { switched = true; break; }
+          }
+        } catch { /* Reconnection is handled inside adapter.watch; a turn abort ends the pass. */ }
+        if (abort.signal.aborted) return;
+        if (!switched && !(pendingSession && pendingSession !== activeSession)) return;
+        const next = pendingSession!; pendingSession = undefined;
+        live.switchRoot(next);
+        activeSession = next; active.session = next; saveJson(configPath, active);
+        turn = new AbortController();
+        console.log(`Now streaming ${next}. New chats keep streaming here.`);
+      }
+    })();
     const commands = (async () => {
-      if (!adapter.prompt || agent !== 'opencode') return;
+      if (agent !== 'opencode' || (!adapter.prompt && !adapter.control)) return;
       await observationReady;
       while (!abort.signal.aborted) {
         try {
-          const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session }, abort.signal);
+          const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control) }, abort.signal);
           if (typeof result.text === 'string' && result.text.trim()) {
-            let ok = false;
-            try { await adapter.prompt(session!, result.text, abort.signal); ok = true; console.log('Telegram task submitted to the selected OpenCode session.'); }
-            catch { if (!abort.signal.aborted) console.error('A Telegram task could not be submitted to OpenCode. Send it again after checking the session.'); }
-            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok }, abort.signal).catch(() => {});
+            let ok = false, reply: string | undefined;
+            try {
+              const text = result.text.trim();
+              if (/^\/ghost(\s|$)/i.test(text)) {
+                reply = (await handleGhost(text, { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 4000);
+                ok = true;
+              } else if (text.startsWith('/') && adapter.control) {
+                const control = await adapter.control(activeSession, text, abort.signal);
+                ok = true;
+                reply = control.text.slice(0, 4000);
+                if (control.session && control.session !== activeSession && !abort.signal.aborted) {
+                  pendingSession = control.session;
+                  turn.abort(); // Ends this watch pass; the watching loop performs the switch.
+                }
+              } else if (adapter.prompt) {
+                await adapter.prompt(activeSession, text, abort.signal);
+                ok = true;
+                console.log('Telegram task submitted to the selected OpenCode session.');
+              }
+            } catch (error) {
+              if (!abort.signal.aborted) {
+                console.error('A Telegram task could not be submitted to OpenCode. Send it again after checking the session.');
+                if (reply === undefined && error instanceof Error) reply = `The command could not be executed.\n${error.message}`.slice(0, 4000);
+              }
+            }
+            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}) }, abort.signal).catch(() => {});
           }
         } catch (error) {
           if (abort.signal.aborted) return;
@@ -173,11 +229,9 @@ async function main() {
       }
     })();
     try {
-      for await (const event of adapter.watch(session!, abort.signal, signalReady)) {
-        if (live.receive(event)) void syncEpoch().catch(() => {});
-      }
+      await watching;
     }
-    finally { stop(); await Promise.all([delivery, commands]); }
+    finally { stop(); await Promise.all([delivery, commands]).catch(() => {}); }
     if (fatal) throw fatal;
     console.log(`Stopped. ${journal.pending} source events pending delivery.`);
   } finally {

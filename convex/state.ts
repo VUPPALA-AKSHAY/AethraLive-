@@ -163,7 +163,16 @@ export const telegramCommand = internalMutation({
       else await ctx.db.insert("selections", { user: args.user, device: target._id });
       return `Selected ${target.name} (${target.agent}). Your next message goes to its active session.`;
     }
-    if (args.text.startsWith("/")) return "Unknown command. Use /devices, /use, or /revoke.";
+    if (args.text.startsWith("/")) {
+      const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
+      const device = selection ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
+      if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a command." : "No active device. Start an OpenCode watcher first.";
+      if (device.controls !== true) return `${device.name} is running an older aethralive without remote commands. On the laptop run: npm install -g aethralive@latest, then start it again.`;
+      const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
+      if (pending.length >= 10) return "The device task queue is full. Try again later.";
+      await ctx.db.insert("commands", { device: device._id, session: device.session, text: args.text, created: args.now, delivered: false });
+      return `Command queued for ${device.name}.`;
+    }
     if (!args.text.trim() || args.text.length > 4000) return "Task must contain 1–4000 characters.";
     const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
     const device = selection ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
@@ -178,28 +187,31 @@ export const telegramCommand = internalMutation({
 // Marking a task delivered before returning it avoids executing it twice after
 // reconnect, at the cost of possible loss if the client crashes afterward.
 export const takeCommand = internalMutation({
-  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number() },
+  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
     if (!device || device.revoked) return { authorized: false as const };
-    await ctx.db.patch(device._id, { lastSeen: args.now, agent: args.agent, session: args.session });
+    await ctx.db.patch(device._id, { lastSeen: args.now, agent: args.agent, session: args.session, ...(args.controls === undefined ? {} : { controls: args.controls }) });
     const command = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).first();
     if (!command) return { authorized: true as const };
-    if (command.created < args.now - 600000 || command.session !== args.session) { await ctx.db.delete(command._id); return { authorized: true as const }; }
+    // Slash commands may retarget the session themselves (/continue, /new), so only
+    // plain prompts are dropped on a session mismatch. Age still expires everything.
+    if (command.created < args.now - 600000 || (!command.text.startsWith("/") && command.session !== args.session)) { await ctx.db.delete(command._id); return { authorized: true as const }; }
     await ctx.db.patch(command._id, { delivered: true });
     return { authorized: true as const, text: command.text, id: command._id };
   },
 });
 
 export const finishCommand = internalMutation({
-  args: { credentialHash: v.string(), command: v.id("commands") },
+  args: { credentialHash: v.string(), command: v.id("commands"), text: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
     if (!device || device.revoked) return null;
     const command = await ctx.db.get(args.command);
     if (!command || command.device !== device._id || !command.delivered) return null;
     await ctx.db.delete(command._id);
-    return { chat: device.chat };
+    const text = args.text === undefined ? undefined : args.text.slice(0, 4000);
+    return { chat: device.chat, ...(text && text.trim() ? { text } : {}) };
   },
 });
 
