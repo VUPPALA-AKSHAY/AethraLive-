@@ -1,24 +1,247 @@
 # AethraLive
 
-Actual coding-agent activity in your private Telegram chat: readable streaming replies, expandable thoughts and tool cards, full output attachments, and automatic pause when a run stops. Send the next task from Telegram to your selected OpenCode session. Activity is forwarded without AI summaries.
+[![npm version](https://img.shields.io/npm/v/aethralive?color=cb3837&logo=npm)](https://www.npmjs.com/package/aethralive)
+[![node](https://img.shields.io/node/v/aethralive?color=339933&logo=node.js)](https://nodejs.org/)
+[![GitHub](https://img.shields.io/badge/GitHub-VUPPALA--AKSHAY%2FAethraLive--181717?logo=github)](https://github.com/VUPPALA-AKSHAY/AethraLive-)
+[![Telegram](https://img.shields.io/badge/Telegram-%40AethraLiveBot-26A5E4?logo=telegram)](https://t.me/AethraLiveBot)
 
-Formerly CodeRemote. All users share [@AethraLiveBot](https://t.me/AethraLiveBot), with separate private pairings. The shared relay is hosted on Convex at `https://standing-armadillo-358.convex.site`. The CLI is published as [`aethralive`](https://www.npmjs.com/package/aethralive).
+> **Live coding-agent activity in your private Telegram chat.**
+> Readable streaming replies, expandable thoughts and tool cards, full output attachments, and automatic pause when a run stops. Send the next task from Telegram to your selected OpenCode session. Activity is forwarded without AI summaries.
 
-## Start using AethraLive
+Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiveBot), with separate private pairings. The shared relay is hosted on Convex at `https://standing-armadillo-358.convex.site`. The CLI is published as [`aethralive`](https://www.npmjs.com/package/aethralive).
 
-Requires Node.js 24+ and an existing supported coding agent. Run:
+---
+
+## Table of Contents
+
+- [Features](#-features)
+- [Quick Start (End Users)](#-quick-start-end-users)
+- [Installation](#-installation)
+- [Supported Agents](#-supported-agents)
+- [Commands](#-commands)
+- [Configuration](#-configuration)
+- [Architecture](#-architecture)
+- [Run Locally (Relay Owner Only)](#-run-locally-relay-owner-only)
+- [Deploy & Validate](#-deploy--validate)
+- [Ghost Mode (Windows)](#-ghost-mode-windows-reversible)
+- [Status Widgets](#-status-widgets)
+- [Presentation & Lifecycle](#-presentation--lifecycle)
+- [Storage, Reconnects & Privacy](#-storage-reconnects--privacy)
+- [Security](#-security)
+- [Limitations](#-limitations)
+- [Contributing](#-contributing)
+- [License](#-license)
+- [Sources](#-sources)
+
+---
+
+## ✨ Features
+
+- **Readable streaming replies** — assistant text appears directly; IDs, JSON envelopes, model metadata, usage accounting and lifecycle bookkeeping never surface as chat messages.
+- **Expandable thoughts & tool cards** — native Telegram block quotations; tool start, input and completion update the same card.
+- **Full output attachments** — large tool outputs become `.txt` attachments with the actual content; files over 512 KiB split into byte parts.
+- **Automatic pause** — interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation; the next `Running` event resumes delivery.
+- **Two-way prompting** — send the next task from Telegram to your selected OpenCode session (OpenCode only).
+- **Multi-device support** — `/devices` and `/use <device-id>` resolve ambiguity across active devices.
+- **Ghost Mode (Windows)** — keep the laptop awake with the lid closed, reversible, with recovery agent.
+- **Status widgets** — native private status cards with expandable session details; automatic fallback.
+- **Shared bot, isolated chats** — one bot token on the relay; each installation gets its own pairing credential and chat mapping.
+- **At-least-once delivery** — local journaling, checkpoints, retry on Telegram throttling, network-resilient resume.
+- **Unicode-safe continuation** — text continues in a new message after 3,600 UTF-16 units, preserving Unicode pairs.
+
+---
+
+## 🚀 Quick Start (End Users)
+
+Requires **Node.js 24+** and an existing supported coding agent.
 
 ```powershell
 npx.cmd aethralive
 ```
 
-Scan the QR code or open the pairing link, tap **Start** in Telegram, then select your OpenCode session. Keep the watcher and OpenCode running. Send a message in Telegram to queue the next task in that same session; its activity streams back here. With multiple active devices, send `/devices` and choose one with `/use <device-id>`. End users do not need a bot token, a separate bot, a server, or a relay URL.
+1. Scan the QR code or open the pairing link.
+2. Tap **Start** in Telegram.
+3. Select your OpenCode session.
+4. Keep the watcher and OpenCode running.
+5. Send a message in Telegram to queue the next task in that same session; its activity streams back.
 
-For a global installation, use `npm.cmd install --global aethralive`, then `aethralive`. Codex and JSONL currently support viewing activity only; Telegram task submission is implemented for OpenCode.
+With multiple active devices, send `/devices` and choose one with `/use <device-id>`.
 
-Existing installations retain their saved relay. If you intentionally want to move an older local pairing to the shared bot, stop its watcher, run `aethralive unpair`, then pair again with `aethralive connect`. A self-hosted relay remains supported through `--relay`.
+> End users do **not** need a bot token, a separate bot, a server, or a relay URL. Codex and JSONL currently support **viewing activity only**; Telegram task submission is implemented for OpenCode.
 
-## Run locally (relay owner only)
+Existing installations retain their saved relay. To intentionally move an older local pairing to the shared bot: stop its watcher, run `aethralive unpair`, then pair again with `aethralive connect`. A self-hosted relay remains supported through `--relay`.
+
+---
+
+## 📦 Installation
+
+### End users (global)
+
+```powershell
+npm.cmd install --global aethralive
+aethralive connect
+```
+
+The command prints a QR code and pairing link. Scan it with Telegram and tap **Start**. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.
+
+### From source (relay owner / contributor)
+
+```powershell
+npm.cmd install
+npm.cmd run build
+```
+
+---
+
+## 🤖 Supported Agents
+
+| Agent | Observe activity | Telegram task submission | Notes |
+| --- | --- | --- | --- |
+| **OpenCode** | ✅ via official client (v2.3.x) | ✅ `session.prompt` | Discovers existing background service; never starts another session. |
+| **Codex** | ✅ experimental local-log adapter | ❌ viewing only | Tails `$CODEX_HOME/sessions` (default `~/.codex/sessions`). |
+| **JSONL** | ✅ neutral integration | ❌ viewing only | Tails a file supplied by another integration. |
+
+**OpenCode:** discovers an existing OpenCode v2.3.x background service through the official client. It never starts another agent session. `--opencode-url URL` selects an explicit existing endpoint; `OPENCODE_TOKEN` supplies optional bearer authentication. Source events are live-only and session/descendant scoped. Filesystem/global events without session attribution are not guessed or forwarded.
+
+**Codex:** discovers recent logs in `$CODEX_HOME/sessions` (default `~/.codex/sessions`). `--events FILE` selects an explicit Codex log. It tails newly appended assistant messages, exposed reasoning summaries, tool calls/results, and task lifecycle. Encrypted reasoning, instructions and duplicate agent-message records are ignored. This is an experimental local-log adapter verified against installed records, not an official streaming API. Text timing depends on when Codex writes its log; token-by-token output is not guaranteed.
+
+**Other agents:** `--agent jsonl` tails a file supplied by another integration. That integration writes the neutral `Activity` contract from `src/activity.ts`, for example:
+
+```json
+{"agent":"My agent","session":"external","kind":"status","id":"run-1","state":"Running"}
+{"agent":"My agent","session":"external","kind":"text","id":"reply-1","phase":"delta","text":"Actual streamed text"}
+{"agent":"My agent","session":"external","kind":"tool","id":"tool-1","title":"Read","input":"src/main.ts","state":"Running"}
+{"agent":"My agent","session":"external","kind":"tool","id":"tool-1","text":"Actual file contents","state":"Completed"}
+{"agent":"My agent","session":"external","kind":"status","id":"run-1","state":"Stopped"}
+```
+
+Kinds are `text`, `thought`, `tool`, `status`, and `notice`. Text phases are `start`, `delta`, and `end`; block IDs identify the same logical message or tool across updates. Lifecycle states include `Running`, `Completed`, `Failed`, `Idle`, `Stopped`, and `Offline`. The source must emit lifecycle signals to enable automatic stop detection. Antigravity and other editors need a source adapter/feed; they are not automatically observable just because they are installed.
+
+---
+
+## ⌨️ Commands
+
+```powershell
+npm.cmd start -- --agent opencode --session SESSION_ID
+npm.cmd start -- --agent codex
+npm.cmd start -- --agent jsonl --events ./agent-events.jsonl --session external
+npm.cmd start -- agents
+npm.cmd start -- connect
+npm.cmd start -- status
+npm.cmd start -- stop
+npm.cmd start -- unpair
+```
+
+`npm.cmd start` loads `.env`. Direct `node dist/cli.js` uses shell environment variables. Use `AETHRALIVE_HOME` or `--home DIR` consistently; the default is `~/.aethralive`. Previous CodeRemote state can be reused by pointing this variable to its previous directory. One foreground watcher runs per home directory. `stop` stops monitoring without stopping your agent or revoking pairing. `unpair` revokes this device; Telegram `/revoke` revokes all devices belonging to that sender.
+
+### Ghost Mode CLI
+
+```powershell
+aethralive ghost on|off|status|install|remove
+```
+
+`/ghost status` shows the expiry time and the saved originals.
+
+---
+
+## ⚙️ Configuration
+
+### Relay (`.env`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | — | Bot token from BotFather. Relay-only; never distribute. |
+| `TELEGRAM_MODE` | `polling` | `polling` (dev) or `webhook` (production). |
+| `TELEGRAM_WEBHOOK_SECRET` | — | 32–256 URL-safe chars; required for webhook mode. |
+| `AETHRALIVE_WIDGETS` | `true` | Enable native status widgets. |
+| `AETHRALIVE_HOST` | `127.0.0.1` | Bind host. Use `0.0.0.0` only inside a private container/network. |
+| `PORT` | `8787` | HTTP port. |
+| `AETHRALIVE_DB` | `./data/pairing.sqlite` | SQLite database path. |
+| `AETHRALIVE_RELAY` | `http://127.0.0.1:8787` | Relay URL used by the CLI. |
+| `AETHRALIVE_HOME` | `~/.aethralive` | Writable dir for credentials, raw logs, outbox. |
+
+### CLI flags
+
+| Flag | Description |
+| --- | --- |
+| `--agent <name>` | `opencode`, `codex`, or `jsonl`. |
+| `--session <id>` | Session id (OpenCode/JSONL). |
+| `--events <file>` | Events file (Codex/JSONL). |
+| `--opencode-url <url>` | Explicit OpenCode endpoint. |
+| `--home <dir>` / `AETHRALIVE_HOME` | Override home directory. |
+| `--relay <url>` | Override relay URL. |
+
+Environment: `OPENCODE_TOKEN` (optional bearer auth for OpenCode), `CODEX_HOME` (default `~/.codex`), `AETHRALIVE_RELAY`.
+
+---
+
+## 🏗 Architecture
+
+```
+┌─────────────┐      observe       ┌──────────────────┐
+│  Coding     │ ────────────────► │  Local Watcher   │
+│  Agent      │   (OpenCode /     │  (CLI, Node 24+) │
+│  (OpenCode, │    Codex / JSONL) │                  │
+│  Codex, …)  │                   └────────┬─────────┘
+└─────────────┘                            │  post activity
+                                           ▼
+                                  ┌──────────────────┐
+                                  │   Relay (HTTP)   │
+                                  │  owns bot token  │
+                                  │  SQLite state    │
+                                  └────────┬─────────┘
+                                           │  Telegram Bot API
+                                           ▼
+                                  ┌──────────────────┐
+                                  │  Your private    │
+                                  │  Telegram chat   │
+                                  └──────────────────┘
+```
+
+1. The **relay** owns `TELEGRAM_BOT_TOKEN` and is the only Telegram update receiver for the bot.
+2. A **CLI installation** creates a one-time pairing QR/link.
+3. Telegram pairs the installation to a **device credential**.
+4. The **local watcher** observes the user's agent and posts activity to the relay.
+5. The relay maps the authenticated device to its Telegram chat and delivers formatted messages.
+
+The relay uses SQLite for device ownership, pairing expiry, revocations, Telegram update offsets, receipts, message IDs, and stream generations. It does not store source code or the bot token in the database.
+
+### Shared-bot model
+
+All users use the same bot, but each installation has its own pairing credential and chat mapping. The bot token must stay on the relay host. End users should never receive the token or the relay owner's `.env` file.
+
+One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only reachable from the same computer. A public multi-user product needs one always-on HTTPS relay URL.
+
+### Source map
+
+| File | Responsibility |
+| --- | --- |
+| `src/cli.ts` | CLI commands, QR pairing, session selection, watcher and delivery loop |
+| `src/agents.ts`, `src/adapter.ts` | Codex, JSONL and OpenCode source adapters |
+| `src/activity.ts` | Source event to neutral activity conversion |
+| `src/lifecycle.ts` | Active-run state, interruption and stale-delivery cancellation |
+| `src/local.ts` | Local journal, checkpoints and batching |
+| `src/protocol.ts` | Telegram presentation operations and content formatting |
+| `src/relay-main.ts`, `src/relay.ts` | HTTP server, Telegram update receiver and message delivery |
+| `src/store.ts` | SQLite pairing, device and delivery state |
+| `src/telegram.ts`, `src/widget.ts` | Telegram API calls and optional status widget/fallback |
+| `src/test/` | CLI, presentation, relay and widget tests |
+
+### Pairing & operating details
+
+The CLI requests a pairing, displays a QR and polls with a separate bearer credential. Pairing tokens expire after ten minutes and are single-use. A private Telegram `/start` message completes the pairing. The relay stores hashes of pairing and device credentials; the local client keeps its own device credential in its AethraLive home directory. Protect the local home directory and relay database as sensitive data. `/revoke` revokes the sender's devices; `aethralive unpair` revokes one device. Pairing credentials are not interchangeable with the bot token.
+
+`aethralive connect` pairs without selecting an agent. `aethralive` starts watching; use `--agent opencode`, `--agent codex`, or `--agent jsonl --events <file>`. `status` reports local state and `stop` requests watcher shutdown. The default relay is localhost; remote URLs must use HTTPS. An installation tied to a different relay must currently unpair before changing it.
+
+### Delivery guarantees & boundaries
+
+Text is batched mechanically, without summarizing, and continues into new messages at 3,600 UTF-16 units. Telegram may rate-limit sends or edits, so the watcher retries. Events are journaled locally and delivery is at least once: a crash after Telegram accepts a message but before its receipt is saved can produce a duplicate. Interruptions suppress stale pending presentation while preserving pairing. Telegram and the relay necessarily receive the activity text; avoid sending sensitive project contents if this is unacceptable. No automatic journal-retention policy is implemented.
+
+OpenCode discovery observes an existing service and does not require modifying the user's OpenCode configuration. Other agents require an implemented adapter or a compatible JSONL producer.
+
+---
+
+## 🏠 Run Locally (Relay Owner Only)
 
 Requires Node.js 24+, a supported source, and one Telegram bot from [BotFather](https://t.me/BotFather). The bot and token are configured **once by the relay owner**; do not ask every AethraLive user to create a bot.
 
@@ -49,88 +272,9 @@ The published CLI defaults to the shared Convex relay. When testing a local owne
 
 The relay holds the bot token and determines the recipient from the authenticated device. Each user's chat is isolated. Run only one relay/update receiver for a bot.
 
-## Install as an end user
+---
 
-End users only need Node.js and the published package:
-
-```powershell
-npm.cmd install --global aethralive
-aethralive connect
-```
-
-The command prints a QR code and pairing link. Scan it with Telegram and tap **Start**. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.
-
-## Agents and commands
-
-```powershell
-npm.cmd start -- --agent opencode --session SESSION_ID
-npm.cmd start -- --agent codex
-npm.cmd start -- --agent jsonl --events ./agent-events.jsonl --session external
-npm.cmd start -- agents
-npm.cmd start -- connect
-npm.cmd start -- status
-npm.cmd start -- stop
-npm.cmd start -- unpair
-```
-
-`npm.cmd start` loads `.env`. Direct `node dist/cli.js` uses shell environment variables. Use `AETHRALIVE_HOME` or `--home DIR` consistently; the default is `~/.aethralive`. Previous CodeRemote state can be reused by pointing this variable to its previous directory. One foreground watcher runs per home directory. `stop` stops monitoring without stopping your agent or revoking pairing. `unpair` revokes this device; Telegram `/revoke` revokes all devices belonging to that sender.
-
-**OpenCode:** discovers an existing OpenCode v2.3.x background service through the official client. It never starts another agent session. `--opencode-url URL` selects an explicit existing endpoint; `OPENCODE_TOKEN` supplies optional bearer authentication. Source events are live-only and session/descendant scoped. Filesystem/global events without session attribution are not guessed or forwarded.
-
-**Codex:** discovers recent logs in `$CODEX_HOME/sessions` (default `~/.codex/sessions`). `--events FILE` selects an explicit Codex log. It tails newly appended assistant messages, exposed reasoning summaries, tool calls/results, and task lifecycle. Encrypted reasoning, instructions and duplicate agent-message records are ignored. This is an experimental local-log adapter verified against installed records, not an official streaming API. Text timing depends on when Codex writes its log; token-by-token output is not guaranteed.
-
-**Other agents:** `--agent jsonl` tails a file supplied by another integration. That integration writes the neutral `Activity` contract from `src/activity.ts`, for example:
-
-```json
-{"agent":"My agent","session":"external","kind":"status","id":"run-1","state":"Running"}
-{"agent":"My agent","session":"external","kind":"text","id":"reply-1","phase":"delta","text":"Actual streamed text"}
-{"agent":"My agent","session":"external","kind":"tool","id":"tool-1","title":"Read","input":"src/main.ts","state":"Running"}
-{"agent":"My agent","session":"external","kind":"tool","id":"tool-1","text":"Actual file contents","state":"Completed"}
-{"agent":"My agent","session":"external","kind":"status","id":"run-1","state":"Stopped"}
-```
-
-Kinds are `text`, `thought`, `tool`, `status`, and `notice`. Text phases are `start`, `delta`, and `end`; block IDs identify the same logical message or tool across updates. Lifecycle states include `Running`, `Completed`, `Failed`, `Idle`, `Stopped`, and `Offline`. The source must emit lifecycle signals to enable automatic stop detection. Antigravity and other editors need a source adapter/feed; they are not automatically observable just because they are installed.
-
-## Presentation and lifecycle
-
-- Assistant text appears directly. IDs, JSON envelopes, model metadata, usage accounting, and lifecycle bookkeeping never appear as chat messages.
-- Thoughts and tool inputs/results use native expandable Telegram block quotations. Tool start, input, and completion update the same card. End events finalize streamed blocks without repeating their full content.
-- Text continues in a new message after 3,600 UTF-16 units, preserving Unicode pairs. Consecutive queued updates for the same message combine mechanically without summarizing content.
-- Large tool outputs become `.txt` attachments containing actual output. Files larger than 512 KiB split into byte parts; concatenate them numerically to recover the full content. Source HTML is escaped before relay-generated formatting is applied.
-- Interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation for that run. Late tool/text events are suppressed. Pairing and monitoring remain alive; the next root Running event resumes delivery. Successful completion preserves its final reply.
-- The relay enforces per-device delivery generations and cancels an in-flight request when the generation changes. A message Telegram already accepted cannot be recalled by cancelling its request.
-- Closing a TUI alone does not mean its shared background service stopped working. State reflects the actual agent session, not whether a window is visible.
-- Telegram API throttling remains in effect. Active-run deliveries retry after `retry_after`; interruption supersedes the old queue. Detailed rate-limit tuning is deferred.
-
- ## Ghost Mode (Windows, reversible)
-
-`/ghost on` from Telegram (or `aethralive ghost on`) keeps the laptop awake with the lid closed, so the agent keeps running and the chat stays live. It temporarily sets three Windows power values — lid-close action, automatic sleep timer and automatic hibernate timer — to "do nothing", for **both** plugged-in (AC) and battery (DC). Nothing else changes: no OpenCode configuration, no files, no drivers.
-
-- **Originals saved first.** Before changing anything, the current AC and DC values of all three settings are stored in `ghost.json` inside the AethraLive home directory. `/ghost off` restores those exact values and deletes the marker.
-- **Refusal over guessing.** If any current value cannot be read (hidden setting, localized output), Ghost Mode refuses to enable and changes nothing.
-- **Recovery agent.** Two per-user scheduled tasks (logon + every 5 minutes) run `aethralive-ghost-recovery`, which restores the originals when the watcher process is dead, the session expired, or the laptop was shut down mid-session — Windows never reverts `powercfg` changes by itself across a reboot. `aethralive ghost install|remove` manages the tasks; they are installed automatically on the first `/ghost on`.
-- **8-hour expiry.** The marker expires after 8 hours; the recovery agent restores the originals even if the chat is unreachable.
-- **Heat warning.** Every enable reply warns: hard surface, vents clear, never inside a bag — a running laptop with a closed lid builds heat.
-
-CLI: `aethralive ghost on|off|status|install|remove`. `/ghost status` shows the expiry time and the saved originals.
-
-## Status widgets
-
-Private native status cards show the current agent, latest observed state, device, observation time and expandable session details. The fixed HTML uses Telegram theme variables and system fonts with no network access. `sendWidget` creates a card and `editMessageWidgetData` updates message-specific `chat_data`; no session content is published as shared widget data.
-
-Set `AETHRALIVE_WIDGETS=false` on the relay to use a regular editable status message. Unsupported requests (Bot API 400/404) disable widgets for that device and automatically fall back to that readable status message. Re-pair to retry native widgets after upgrading the API. Older Telegram clients may show unsupported media; expandable thought/tool blocks remain independent of widget support. A timestamp is an observation, not a heartbeat.
-
-`node scripts/widget-preview.mjs` generates local light/dark previews. Tests check Telegram HTML/compression/state limits and the local details toggle. A real Telegram client is needed to verify native rendering.
-
-## Storage, reconnects and privacy
-
-Raw events are flushed to local `events.jsonl` before delivery. The checkpoint saves presentation state after acknowledgement. An active run can resume delivery through network failures. Interrupting or restarting the watcher intentionally skips old pending presentation while preserving the local archive. A torn final append is repaired; completed corrupt records fail loudly. Unknown agent events stay local until an adapter gives them presentation semantics.
-
-The relay SQLite database stores pairing ownership, hashed credentials, revocation, message IDs, operation hashes, delivery generations, and the polling offset. It does not store code or chat-history payloads. The relay handles outgoing contents transiently; Telegram stores delivered messages. Protect local files with OS permissions, including Windows ACLs.
-
-Delivery is at least once. A crash after Telegram accepts a message but before its receipt is committed can duplicate that message. Local logs and receipt metadata currently have no automatic retention policy.
-
-## Deploy and validate
+## 🚢 Deploy & Validate
 
 Use one always-on Node process behind HTTPS, with persistent SQLite storage configured through `AETHRALIVE_DB`. Set `AETHRALIVE_HOST=0.0.0.0` only inside the intended private container/network and proxy it securely. CLI remote URLs must use HTTPS. Monitor `/health`, disk space and sanitized logs. Disable request-body/Authorization logging at the proxy. The relay caps JSON requests at 2 MiB and queued operations at 100.
 
@@ -143,4 +287,95 @@ npm.cmd pack
 
 Tests use temporary databases and fake sources/Telegram transport, including the actual CLI subprocess. They cover readable streaming, Unicode continuation, attachments, lifecycle cancellation, queue races, account isolation, pairing persistence, and alternate adapters. The package excludes local history, tokens, databases, tests and the source transcript. Publishing and hosting are separate operations.
 
-Sources: [OpenCode client](https://opencode.ai/docs/build/client/), [Telegram Bot API](https://core.telegram.org/bots/api).
+---
+
+## 👻 Ghost Mode (Windows, reversible)
+
+`/ghost on` from Telegram (or `aethralive ghost on`) keeps the laptop awake with the lid closed, so the agent keeps running and the chat stays live. It temporarily sets three Windows power values — lid-close action, automatic sleep timer and automatic hibernate timer — to "do nothing", for **both** plugged-in (AC) and battery (DC). Nothing else changes: no OpenCode configuration, no files, no drivers.
+
+- **Originals saved first.** Before changing anything, the current AC and DC values of all three settings are stored in `ghost.json` inside the AethraLive home directory. `/ghost off` restores those exact values and deletes the marker.
+- **Refusal over guessing.** If any current value cannot be read (hidden setting, localized output), Ghost Mode refuses to enable and changes nothing.
+- **Recovery agent.** Two per-user scheduled tasks (logon + every 5 minutes) run `aethralive-ghost-recovery`, which restores the originals when the watcher process is dead, the session expired, or the laptop was shut down mid-session — Windows never reverts `powercfg` changes by itself across a reboot. `aethralive ghost install|remove` manages the tasks; they are installed automatically on the first `/ghost on`.
+- **8-hour expiry.** The marker expires after 8 hours; the recovery agent restores the originals even if the chat is unreachable.
+- **Heat warning.** Every enable reply warns: hard surface, vents clear, never inside a bag — a running laptop with a closed lid builds heat.
+
+---
+
+## 📊 Status Widgets
+
+Private native status cards show the current agent, latest observed state, device, observation time and expandable session details. The fixed HTML uses Telegram theme variables and system fonts with no network access. `sendWidget` creates a card and `editMessageWidgetData` updates message-specific `chat_data`; no session content is published as shared widget data.
+
+Set `AETHRALIVE_WIDGETS=false` on the relay to use a regular editable status message. Unsupported requests (Bot API 400/404) disable widgets for that device and automatically fall back to that readable status message. Re-pair to retry native widgets after upgrading the API. Older Telegram clients may show unsupported media; expandable thought/tool blocks remain independent of widget support. A timestamp is an observation, not a heartbeat.
+
+`node scripts/widget-preview.mjs` generates local light/dark previews. Tests check Telegram HTML/compression/state limits and the local details toggle. A real Telegram client is needed to verify native rendering.
+
+---
+
+## 🎬 Presentation & Lifecycle
+
+- Assistant text appears directly. IDs, JSON envelopes, model metadata, usage accounting, and lifecycle bookkeeping never appear as chat messages.
+- Thoughts and tool inputs/results use native expandable Telegram block quotations. Tool start, input, and completion update the same card. End events finalize streamed blocks without repeating their full content.
+- Text continues in a new message after 3,600 UTF-16 units, preserving Unicode pairs. Consecutive queued updates for the same message combine mechanically without summarizing content.
+- Large tool outputs become `.txt` attachments containing actual output. Files larger than 512 KiB split into byte parts; concatenate them numerically to recover the full content. Source HTML is escaped before relay-generated formatting is applied.
+- Interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation for that run. Late tool/text events are suppressed. Pairing and monitoring remain alive; the next root Running event resumes delivery. Successful completion preserves its final reply.
+- The relay enforces per-device delivery generations and cancels an in-flight request when the generation changes. A message Telegram already accepted cannot be recalled by cancelling its request.
+- Closing a TUI alone does not mean its shared background service stopped working. State reflects the actual agent session, not whether a window is visible.
+- Telegram API throttling remains in effect. Active-run deliveries retry after `retry_after`; interruption supersedes the old queue. Detailed rate-limit tuning is deferred.
+
+---
+
+## 💾 Storage, Reconnects & Privacy
+
+Raw events are flushed to local `events.jsonl` before delivery. The checkpoint saves presentation state after acknowledgement. An active run can resume delivery through network failures. Interrupting or restarting the watcher intentionally skips old pending presentation while preserving the local archive. A torn final append is repaired; completed corrupt records fail loudly. Unknown agent events stay local until an adapter gives them presentation semantics.
+
+The relay SQLite database stores pairing ownership, hashed credentials, revocation, message IDs, operation hashes, delivery generations, and the polling offset. It does not store code or chat-history payloads. The relay handles outgoing contents transiently; Telegram stores delivered messages. Protect local files with OS permissions, including Windows ACLs.
+
+Delivery is at least once. A crash after Telegram accepts a message but before its receipt is committed can duplicate that message. Local logs and receipt metadata currently have no automatic retention policy.
+
+---
+
+## 🔒 Security
+
+- Never commit `.env`, Telegram tokens, npm tokens, Convex deploy keys, or GitHub credentials.
+- Do not paste secrets into chat.
+- Keep the GitHub repository private unless public source distribution is intentional.
+- Review `npm pack --dry-run` before every npm publish.
+- The bot token must stay on the relay host; end users never receive it.
+- Protect the local home directory and relay database as sensitive data.
+
+---
+
+## ⚠️ Limitations
+
+- The original relay is a long-running Node process using native SQLite. A separate Convex implementation now exists and has been deployed without Telegram activation; live end-to-end testing and cutover remain outstanding.
+- PocketBase, Cloudflare Workers, and Trigger.dev are not drop-in deployment targets for the original Node server.
+- Codex and JSONL support viewing activity only; remote prompting is OpenCode-only.
+- No automatic journal-retention policy is implemented.
+- Real incoming Telegram task verification remains outstanding (see `todo.md` / `convex.md`).
+
+---
+
+## 🤝 Contributing
+
+1. Fork and clone the repository.
+2. Install dependencies: `npm.cmd install`.
+3. Build: `npm.cmd run build`.
+4. Run tests: `npm.cmd test`.
+5. Open a pull request against `main`.
+
+Please keep the GitHub repository private unless public source distribution is intentional, and never commit secrets.
+
+---
+
+## 📄 License
+
+License information is available in the repository. (No license file is currently declared in `package.json`.)
+
+---
+
+## 🙏 Sources
+
+- [OpenCode client](https://opencode.ai/docs/build/client/)
+- [Telegram Bot API](https://core.telegram.org/bots/api)
+- npm: [`aethralive`](https://www.npmjs.com/package/aethralive)
+- GitHub: [VUPPALA-AKSHAY/AethraLive-](https://github.com/VUPPALA-AKSHAY/AethraLive-)
