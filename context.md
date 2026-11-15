@@ -38,7 +38,7 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 - Node requirement: `>=24`
 - GitHub repository: `https://github.com/VUPPALA-AKSHAY/AethraLive-` (private)
 - Main branch: `main`
-- Latest documented commit: `b7958f2`
+- Latest documented commit: `65b4cfc`
 
 ## Security rules
 
