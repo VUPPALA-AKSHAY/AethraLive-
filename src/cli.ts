@@ -231,7 +231,12 @@ async function main() {
     try {
       await watching;
     }
-    finally { stop(); await Promise.all([delivery, commands]).catch(() => {}); }
+    finally {
+      stop(); await Promise.all([delivery, commands]).catch(() => {});
+      // Revocation removes all remote control, so an active Ghost Mode session must
+      // restore the original power settings immediately, not at its expiry deadline.
+      if (fatal instanceof ApiError && fatal.status === 401) await ghostOff(directory).catch(() => {});
+    }
     if (fatal) throw fatal;
     console.log(`Stopped. ${journal.pending} source events pending delivery.`);
   } finally {

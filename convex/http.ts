@@ -186,12 +186,12 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   if (match) {
     const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match[1]), chat: String(m.chat.id), user: String(m.from.id), now: Date.now() });
     if (paired === "duplicate") return json(200, { ok: true });
-    reply = paired === "paired" ? "AethraLive paired. Activity will appear here. Use /revoke to disconnect all your devices." : "Pairing expired or already used. Generate a new QR code on your laptop.";
+    reply = paired === "paired" ? "AethraLive paired. Activity will appear here, and your agent's chats continue where you left off. Use /revoke to disconnect all your devices." : "Pairing expired or already used. Generate a new QR code on your laptop.";
   } else if (text === "/revoke") {
     const revoked = await ctx.runMutation(internal.state.revokeUserUpdate, { updateId: update.update_id, user: String(m.from.id) });
     if (!revoked) return json(200, { ok: true });
-    reply = "All your AethraLive devices have been revoked.";
-  } else if (text === "/start" || text === "/help") reply = "Run npx aethralive on your laptop and scan its pairing QR code. Use /devices to select an active device.";
+    reply = "All your AethraLive devices have been revoked. Any active Ghost Mode session restores the laptop's original power settings automatically within seconds.";
+  } else if (text === "/start" || text === "/help") reply = "Run this on your laptop terminal:\nnpx aethralive\nThen scan the QR code shown there (or tap its pairing link in this chat). Your Telegram chat and your agent's chats continue where you left off. Use /devices to select an active device.";
   else if (text) {
     reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(m.from.id), chat: String(m.chat.id), text, now: Date.now() }) ?? undefined;
   }
