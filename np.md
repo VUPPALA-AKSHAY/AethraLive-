@@ -31,7 +31,7 @@ Confirm `.env`, databases, logs, credentials, source transcripts, and local arch
 
 ## Release a new version
 
-Update the version without manually editing unrelated fields:
+On a clean worktree, choose a new version. By default `npm version` also creates a Git commit and tag; review that behavior before running it:
 
 ```powershell
 npm version patch
@@ -64,3 +64,14 @@ Users do not need the Telegram bot token. They only need the published CLI and t
 ## Release safety
 
 Never publish from a directory containing `.env` if package inclusion rules have not been reviewed. Publishing is public distribution even when the GitHub repository is private. The package should contain only the runtime files, README, package metadata, and placeholder `.env.example`.
+
+## End-to-end release checklist
+
+1. Verify the intended branch and worktree with `git status`; review uncommitted changes before proceeding.
+2. Verify `npm whoami` is `vuppalaakshay` and `npm view aethralive version` matches expectations. A published version cannot simply be overwritten; choose a new version.
+3. Run tests, then select the version. `npm version patch` changes package metadata and, by default, commits and tags it. Inspect `git status`, `git log -1` and `git tag --points-at HEAD` afterward.
+4. Run `npm.cmd pack --dry-run` and inspect every included file. The `files` allowlist in `package.json` controls the normal contents; also check compiled output and source maps for secrets or private content.
+5. Run `npm publish` and complete npm's browser or 2FA challenge. Verify `npm view aethralive version` and `npm view aethralive dist-tags --json`; registry propagation may take a short time.
+6. Push the release commit and tag explicitly to the intended GitHub remote. Pushing GitHub changes and publishing npm are separate actions; a failure of either needs its own recovery.
+
+`npm install aethralive` installs a local dependency; `npm install --global aethralive` exposes the `aethralive` command on the user's PATH. `npx aethralive` can run the package without a global installation. A working hosted relay is still required for remote users, and the current default is localhost unless `--relay` or `AETHRALIVE_RELAY` is supplied. Changing the GitHub README alone does not update the README already published inside version `0.2.0`; publish a new version to update npm's package contents.

@@ -38,7 +38,7 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 - Node requirement: `>=24`
 - GitHub repository: `https://github.com/VUPPALA-AKSHAY/AethraLive-` (private)
 - Main branch: `main`
-- Latest documented commit: `65b4cfc`
+- Check the current commit with `git log -1 --oneline`; it changes as work continues.
 
 ## Security rules
 
@@ -50,4 +50,35 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 
 ## Current limitations
 
-The existing relay is a regular long-running Node process using native SQLite. Convex, PocketBase, Cloudflare Workers, and Trigger.dev are not drop-in deployment targets for this code. Moving to one of those services requires a deliberate backend adapter/rewrite.
+The original relay is a long-running Node process using native SQLite. A separate Convex implementation now exists and has been deployed without Telegram activation; live end-to-end testing and cutover remain outstanding. PocketBase, Cloudflare Workers, and Trigger.dev are not drop-in deployment targets for the original Node server.
+
+## Two-way prompting in progress
+
+The current working tree adds a prompt capability to the agent adapter, implemented for OpenCode using `session.prompt` on the already selected session. The Convex relay can route a Telegram message to an active paired device, and `/devices` and `/use` resolve ambiguity. Codex and JSONL do not currently support remote prompting. This capability is implemented and mock-tested but has not been validated with a real Telegram user and OpenCode session or released to npm. See `todo.md` and `convex.md` for remaining work and failure behavior.
+
+## Source map
+
+| File | Responsibility |
+| --- | --- |
+| `src/cli.ts` | CLI commands, QR pairing, session selection, watcher and delivery loop |
+| `src/agents.ts`, `src/adapter.ts` | Codex, JSONL and OpenCode source adapters |
+| `src/activity.ts` | Source event to neutral activity conversion |
+| `src/lifecycle.ts` | Active-run state, interruption and stale-delivery cancellation |
+| `src/local.ts` | Local journal, checkpoints and batching |
+| `src/protocol.ts` | Telegram presentation operations and content formatting |
+| `src/relay-main.ts`, `src/relay.ts` | HTTP server, Telegram update receiver and message delivery |
+| `src/store.ts` | SQLite pairing, device and delivery state |
+| `src/telegram.ts`, `src/widget.ts` | Telegram API calls and optional status widget/fallback |
+| `src/test/` | CLI, presentation, relay and widget tests |
+
+## Pairing and operating details
+
+The CLI requests a pairing, displays a QR and polls with a separate bearer credential. Pairing tokens expire after ten minutes and are single-use. A private Telegram `/start` message completes the pairing. The relay stores hashes of pairing and device credentials; the local client keeps its own device credential in its AethraLive home directory. Protect the local home directory and relay database as sensitive data. `/revoke` revokes the sender's devices; `aethralive unpair` revokes one device. Pairing credentials are not interchangeable with the bot token.
+
+`aethralive connect` pairs without selecting an agent. `aethralive` starts watching; use `--agent opencode`, `--agent codex`, or `--agent jsonl --events <file>`. `status` reports local state and `stop` requests watcher shutdown. The default relay is localhost; remote URLs must use HTTPS. An installation tied to a different relay must currently unpair before changing it.
+
+## Delivery guarantees and boundaries
+
+Text is batched mechanically, without summarizing, and continues into new messages at 3,600 UTF-16 units. Telegram may rate-limit sends or edits, so the watcher retries. Events are journaled locally and delivery is at least once: a crash after Telegram accepts a message but before its receipt is saved can produce a duplicate. Interruptions suppress stale pending presentation while preserving pairing. Telegram and the relay necessarily receive the activity text; avoid sending sensitive project contents if this is unacceptable. No automatic journal-retention policy is implemented.
+
+The bot token was previously exposed in conversation. Rotate it using BotFather and update the relay secret before public deployment; do not record either token in these documents. OpenCode discovery observes an existing service and does not require modifying the user's OpenCode configuration. Other agents require an implemented adapter or a compatible JSONL producer.

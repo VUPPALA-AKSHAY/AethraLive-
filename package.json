@@ -3,16 +3,38 @@
   "version": "0.2.0",
   "description": "Live coding-agent activity in your private Telegram chat",
   "type": "module",
-  "bin": { "aethralive": "dist/cli.js", "aethralive-relay": "dist/relay-main.js" },
-  "files": ["dist/*.js", "dist/*.d.ts", "dist/*.js.map", "README.md", ".env.example"],
-  "engines": { "node": ">=24" },
+  "bin": {
+    "aethralive": "dist/cli.js",
+    "aethralive-relay": "dist/relay-main.js"
+  },
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "dist/*.js.map",
+    "README.md",
+    ".env.example"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "build": "tsc",
     "test": "npm run build && node --test dist/test/*.test.js",
+    "test:convex": "vitest run convex/state.test.ts",
     "start": "node --env-file-if-exists=.env dist/cli.js",
     "relay": "node --env-file-if-exists=.env dist/relay-main.js",
     "prepack": "npm run build"
   },
-  "dependencies": { "@opencode/client": "2.3.0", "qrcode": "^1.5.4" },
-  "devDependencies": { "@types/node": "^24.0.0", "@types/qrcode": "^1.5.5", "typescript": "^5.9.3" }
+  "dependencies": {
+    "@opencode/client": "2.3.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "convex": "^1.50.0",
+    "convex-test": "^0.0.71",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.0"
+  }
 }

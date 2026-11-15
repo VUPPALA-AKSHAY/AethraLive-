@@ -131,6 +131,30 @@ async function main() {
     live.receive({ type: 'activity', created: Date.now(), activity: { agent: agent === 'opencode' ? 'OpenCode' : agent === 'codex' ? 'Codex' : 'External agent', session: session!, kind: 'status', id: 'connected', state: 'Connected' } });
     console.log(`Streaming ${session}. Press Ctrl+C to stop. Activity remains queued locally during relay outages.`);
     let fatal: unknown;
+    let signalReady!: () => void;
+    const observationReady = new Promise<void>(resolve => { signalReady = resolve; });
+    abort.signal.addEventListener('abort', signalReady, { once: true });
+    const commands = (async () => {
+      if (!adapter.prompt || agent !== 'opencode') return;
+      await observationReady;
+      while (!abort.signal.aborted) {
+        try {
+          const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session }, abort.signal);
+          if (typeof result.text === 'string' && result.text.trim()) {
+            let ok = false;
+            try { await adapter.prompt(session!, result.text, abort.signal); ok = true; console.log('Telegram task submitted to the selected OpenCode session.'); }
+            catch { if (!abort.signal.aborted) console.error('A Telegram task could not be submitted to OpenCode. Send it again after checking the session.'); }
+            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok }, abort.signal).catch(() => {});
+          }
+        } catch (error) {
+          if (abort.signal.aborted) return;
+          if (error instanceof ApiError && error.status === 404) { console.log('This relay does not support Telegram tasks. Streaming continues.'); return; }
+          if (error instanceof ApiError && error.status === 401) { fatal = error; stop(); return; }
+          console.error('Telegram task polling delayed.');
+        }
+        await delay(2000, undefined, { signal: abort.signal }).catch(() => {});
+      }
+    })();
     const delivery = (async () => {
       while (!abort.signal.aborted) {
         try {
@@ -149,11 +173,11 @@ async function main() {
       }
     })();
     try {
-      for await (const event of adapter.watch(session!, abort.signal)) {
+      for await (const event of adapter.watch(session!, abort.signal, signalReady)) {
         if (live.receive(event)) void syncEpoch().catch(() => {});
       }
     }
-    finally { stop(); await delivery; }
+    finally { stop(); await Promise.all([delivery, commands]); }
     if (fatal) throw fatal;
     console.log(`Stopped. ${journal.pending} source events pending delivery.`);
   } finally {

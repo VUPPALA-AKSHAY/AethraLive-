@@ -61,3 +61,15 @@ Convex provides a stable production `*.convex.site` URL, but the current relay c
 - [ ] Health endpoint and logs are monitored.
 - [ ] Pair one test device before inviting users.
 - [ ] Confirm a relay restart preserves the pairing.
+
+## Operations and troubleshooting
+
+1. Check Node with `node -v` (24 or newer), build with `npm.cmd run build`, then start the relay in its own terminal.
+2. Request `http://127.0.0.1:8787/health` locally, or `https://<your-host>/health` through the proxy. A successful health response alone does not verify Telegram pairing or delivery.
+3. Pair from a separate client, send an agent response, and confirm readable text and tool activity in that client's Telegram chat.
+4. Restart the relay and verify the same device remains paired; test a second Telegram account to check isolation.
+5. Store backups using a SQLite-aware backup method or stop the relay before copying the database. Restrict access to backups; they contain pairing metadata and hashed credentials.
+
+For `401`, check whether the device was revoked and pair again if needed. For connection failures, check the relay URL, process, DNS, HTTPS proxy and firewall. For `429`, allow the queue to retry according to Telegram's response. Do not run another polling relay for the same bot. Before switching the bot to webhooks, verify Telegram's existing webhook configuration and plan a reversible cutover.
+
+The authenticated Convex team is `vuppala-akshay`, project `aethralive`. The production origin is `https://standing-armadillo-358.convex.site`; `/health` has been verified, but Telegram secrets and webhook cutover are not configured, and real end-to-end validation remains outstanding. Do not give this URL to end users as a functioning relay yet. The public npm package is separate from hosting: installing it does not automatically deploy the relay.

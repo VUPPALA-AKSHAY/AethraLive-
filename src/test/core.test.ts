@@ -220,6 +220,13 @@ test('OpenCode adapter paginates sessions, includes descendants and excludes unr
   assert.deepEqual(events.map(e => e.data?.sessionID), ['parent', 'old-child', 'new-child', 'new-child']);
 });
 
+test('OpenCode prompting uses the existing selected session', async () => {
+  let received: unknown;
+  const adapter = fromClient({ session: { prompt: async (input: unknown) => { received = input; } }, event: {} } as any);
+  await adapter.prompt!('selected-session', 'Task from Telegram', new AbortController().signal);
+  assert.deepEqual(received, { sessionID: 'selected-session', text: 'Task from Telegram', delivery: 'queue' });
+});
+
 test('OpenCode disconnect produces a visible capture gap rather than pretending to replay', async () => {
   const abort = new AbortController();
   const adapter = fromClient({ session: {}, event: { subscribe: async function* () { throw new Error('connection lost'); } } } as any);

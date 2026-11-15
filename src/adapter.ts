@@ -6,7 +6,8 @@ import { openCodeActivity } from './activity.js';
 
 export interface AgentAdapter {
   sessions(): Promise<{ id: string; name: string }[]>;
-  watch(session: string, signal: AbortSignal): AsyncIterable<RawEvent>;
+  watch(session: string, signal: AbortSignal, onReady?: () => void): AsyncIterable<RawEvent>;
+  prompt?(session: string, text: string, signal: AbortSignal): Promise<void>;
 }
 export async function openCodeAdapter(url?: string): Promise<AgentAdapter> {
   const endpoint = url ? undefined : await Service.discover();
@@ -19,6 +20,9 @@ export async function openCodeAdapter(url?: string): Promise<AgentAdapter> {
 export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'session' | 'event'>): AgentAdapter {
   const parents = new Map<string, string | undefined>();
   return {
+    async prompt(session, text, signal) {
+      await client.session.prompt({ sessionID: session, text, delivery: 'queue' }, { signal });
+    },
     async sessions() {
       const sessions: { id: string; name: string }[] = [];
       let cursor: string | undefined;
@@ -29,7 +33,7 @@ export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'sessi
       } while (cursor);
       return sessions;
     },
-    async *watch(session, signal) {
+    async *watch(session, signal, onReady) {
       let disconnected = false;
       while (!signal.aborted) {
         try {
@@ -38,6 +42,7 @@ export function fromClient(client: Pick<ReturnType<typeof OpenCode.make>, 'sessi
             const raw = event as unknown as RawEvent;
             if (raw.type === 'server.connected') {
               disconnected = false;
+              onReady?.();
               if (typeof client.session.get === 'function') {
                 try {
                   const info = await client.session.get({ sessionID: session }, { signal });

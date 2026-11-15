@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -143,6 +143,53 @@ test('connect shows QR and link before agent discovery and saves pairing without
   } finally {
     if (child && child.exitCode === null) { child.kill(); await once(child, 'exit').catch(() => {}); }
     relay.server.closeAllConnections(); await new Promise<void>(r => relay.server.close(() => r())); store.close();
+    if (resolve(directory).startsWith(resolve(tmpdir()) + sep)) rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('watcher submits a Telegram task to the selected OpenCode session and reports the result', { timeout: 20_000 }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aethralive-prompt-'));
+  const home = join(directory, 'home'); mkdirSync(home);
+  let promptPath = '', promptText = '', promptDelivery = '', reported: any, issued = false;
+  const relay = createServer(async (req, res) => {
+    const path = new URL(req.url!, 'http://localhost').pathname;
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    let value: unknown = { ok: true };
+    if (path === '/device') value = { id: 'device', name: 'test', botUrl: 'https://t.me/test_bot' };
+    if (path === '/commands/poll') { value = issued ? {} : { id: 'task-1', text: 'Read the project' }; issued = true; }
+    if (path === '/commands/result') reported = JSON.parse(raw);
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value));
+  });
+  let source: ServerResponse | undefined;
+  const opencode = createServer(async (req, res) => {
+    const path = new URL(req.url!, 'http://localhost').pathname;
+    if (path === '/api/session') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ id: 'selected', title: 'test' }], cursor: {} })); }
+    else if (path === '/api/event') { res.writeHead(200, { 'content-type': 'text/event-stream' }); source = res; res.write(`data: ${JSON.stringify({ type: 'server.connected', data: {} })}\n\n`); }
+    else if (path === '/api/session/selected/prompt') {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      promptPath = path; promptText = JSON.parse(raw).text; promptDelivery = JSON.parse(raw).delivery;
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'msg_test', sessionID: 'selected', time: { created: Date.now() }, type: 'user', payload: { text: promptText }, delivery: 'queue' }));
+    } else { res.writeHead(404); res.end(); }
+  });
+  relay.listen(0, '127.0.0.1'); opencode.listen(0, '127.0.0.1');
+  await Promise.all([once(relay, 'listening'), once(opencode, 'listening')]);
+  const relayUrl = `http://127.0.0.1:${(relay.address() as any).port}`;
+  const sourceUrl = `http://127.0.0.1:${(opencode.address() as any).port}`;
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ relay: relayUrl, credential: 'x'.repeat(43), device: 'device', journal: 'history' }));
+  let child: ChildProcess | undefined, output = '';
+  try {
+    child = spawn(process.execPath, [cli, '--home', home, '--opencode-url', sourceUrl, '--session', 'selected'], { windowsHide: true });
+    child.stdout!.on('data', chunk => { output += chunk; }); child.stderr!.on('data', chunk => { output += chunk; });
+    await until(() => Boolean(reported) || child!.exitCode !== null, 'prompt result');
+    assert.equal(promptPath, '/api/session/selected/prompt', output);
+    assert.equal(promptText, 'Read the project');
+    assert.equal(promptDelivery, 'queue');
+    assert.deepEqual(reported, { id: 'task-1', ok: true });
+    const exited = once(child, 'exit'); await run(['stop', '--home', home]); await exited;
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await once(child, 'exit').catch(() => {}); }
+    source?.end(); opencode.closeAllConnections(); relay.closeAllConnections();
+    await Promise.all([new Promise<void>(r => opencode.close(() => r())), new Promise<void>(r => relay.close(() => r()))]);
     if (resolve(directory).startsWith(resolve(tmpdir()) + sep)) rmSync(directory, { recursive: true, force: true });
   }
 });
