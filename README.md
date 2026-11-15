@@ -4,9 +4,9 @@ Actual coding-agent activity in your private Telegram chat: readable streaming r
 
 Formerly CodeRemote. The bot is [@AethraLiveBot](https://t.me/AethraLiveBot); its username is discovered from the relay token. This project is not published to npm or publicly hosted yet. Use the local commands until publication.
 
-## Run locally
+## Run locally (relay owner only)
 
-Requires Node.js 24+, a supported source, and a Telegram bot from [BotFather](https://t.me/BotFather).
+Requires Node.js 24+, a supported source, and one Telegram bot from [BotFather](https://t.me/BotFather). The bot and token are configured **once by the relay owner**; do not ask every AethraLive user to create a bot.
 
 ```powershell
 npm.cmd install
@@ -15,7 +15,7 @@ npm.cmd run build
 Copy-Item .env.example .env
 ```
 
-Save `TELEGRAM_BOT_TOKEN` directly in `.env`. Never commit or distribute it. Start the relay:
+Save `TELEGRAM_BOT_TOKEN` directly in the relay owner's `.env`. Never commit, embed, or distribute it. Start the single shared relay:
 
 ```powershell
 npm.cmd run relay
@@ -31,9 +31,21 @@ On first run, the terminal shows a unique QR code, a clickable Telegram pairing 
 
 Use `npm.cmd start -- connect` (or `aethralive connect` after installation) to pair by itself without an agent installed/running. Already-paired installations show their bot link and keep their existing pairing; no fresh QR is required. Installation does not launch a hidden postinstall process: users explicitly run `npx aethralive` or the installed `aethralive` command.
 
-For public distribution, the shared relay still needs a deployed HTTPS address and the package needs publication. During development it defaults to the local relay at `http://127.0.0.1:8787`; other users must supply your hosted address with `--relay` or `AETHRALIVE_RELAY`. End users do not need the shared bot token.
+For public distribution, deploy this one shared relay behind HTTPS and give users its URL. During development it defaults to `http://127.0.0.1:8787`, which is reachable only from the same computer. Other users must supply your hosted address with `--relay` or `AETHRALIVE_RELAY`. End users do not need BotFather, a bot token, or a second relay.
 
 The relay holds the bot token and determines the recipient from the authenticated device. Each user's chat is isolated. Run only one relay/update receiver for a bot.
+
+## Install as an end user
+
+End users only need Node.js and the package/repository:
+
+```powershell
+npm.cmd install
+npm.cmd run build
+npm.cmd start -- connect --relay https://YOUR-HOSTED-RELAY
+```
+
+The command prints a QR code and pairing link. Scan it with Telegram and tap **Start**. Each installation gets its own pairing credential and receives only its own agent activity, while all users continue using the same shared bot. Never copy the relay owner's `.env` or `TELEGRAM_BOT_TOKEN` to an end-user machine.
 
 ## Agents and commands
 
