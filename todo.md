@@ -13,7 +13,7 @@
 - [x] Verify the real local watcher is online: selected Greeting (`ses_e1f362113ffeyruQSOXShDEKGs`), Convex heartbeat age three seconds after restart. No synthetic agent task was submitted.
 - [x] Verify 39 Node tests and 16 Convex tests; rerun the five CLI integration tests after the final startup changes. Runtime audit: zero advisories. Package preview: 57 allowed files, no local credentials/state.
 - [x] Submit npm 0.3.4 with the owner's browser/2FA authorization; npm exited successfully with `+ aethralive@0.3.4`.
-- [ ] Verify npm registry propagation: initial checks after publication still returned 0.3.3 as latest.
+- [x] Verify npm registry propagation: version endpoint, latest endpoint, and tarball all return HTTP 200 for 0.3.4.
 - [x] Push the checked onboarding fixes to main (`f5b663d`); include the follow-up for stale revoked device selection in the release record commit. Real user Telegram task verification remains separate from mock tests.
 
 - [x] Authorize Convex and create an isolated development project under `vuppala-akshay`.
