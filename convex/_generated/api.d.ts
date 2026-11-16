@@ -10,6 +10,7 @@
 
 import type * as crons from "../crons.js";
 import type * as http from "../http.js";
+import type * as miniapp from "../miniapp.js";
 import type * as state from "../state.js";
 
 import type {
@@ -21,6 +22,7 @@ import type {
 declare const fullApi: ApiFromModules<{
   crons: typeof crons;
   http: typeof http;
+  miniapp: typeof miniapp;
   state: typeof state;
 }>;
 

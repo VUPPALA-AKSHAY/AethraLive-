@@ -10,6 +10,7 @@ const token = env.TELEGRAM_BOT_TOKEN ?? process.env.TELEGRAM_BOT_TOKEN;
 if (!token) { console.error('TELEGRAM_BOT_TOKEN missing from .env'); process.exit(1); }
 
 const commands = [
+  { command: 'app', description: 'Open the AethraLive dashboard' },
   { command: 'start', description: 'Connect or check your laptop connection' },
   { command: 'pair', description: 'Connect using the AL- code from your laptop' },
   { command: 'help', description: 'How AethraLive works' },

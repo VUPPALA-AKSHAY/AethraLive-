@@ -66,7 +66,7 @@ test('an action finalizes the prior stream without rewriting its content', () =>
   assert.match((tool.actions[0] as any).text, /npm test/);
   const ended = render({ type: 'session.reasoning.ended', data: { sessionID: 'session', text: 'visible reasoning' } }, 2, tool.state);
   assert.equal(ended.actions.length, 0, 'full ended payload must not duplicate streamed thought');
-  assert.match(telegramText(start.actions[0] as any), /blockquote expandable/);
+  assert.match(telegramText(start.actions[0] as any), /<blockquote>/);
 });
 
 test('large events are lossless attachments; oversized documents split into reconstructable byte parts', () => {

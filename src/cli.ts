@@ -200,53 +200,77 @@ async function main() {
     live.receive({ type: 'activity', created: Date.now(), activity: { agent: agent === 'opencode' ? 'OpenCode' : agent === 'codex' ? 'Codex' : 'External agent', session: session!, kind: 'status', id: 'connected', state: 'Connected' } });
     console.log(`Streaming ${session}. Press Ctrl+C to stop. Activity remains queued locally during relay outages.`);
     let fatal: unknown;
-    let signalReady!: () => void;
-    const observationReady = new Promise<void>(resolve => { signalReady = resolve; });
-    abort.signal.addEventListener('abort', signalReady, { once: true });
     let activeSession = session!, pendingSession: string | undefined;
+    let finishSwitch: (() => void) | undefined;
     let turn = new AbortController();
     const watching = (async () => {
       while (!abort.signal.aborted) {
         let switched = false;
         try {
-          for await (const event of adapter.watch(activeSession, AbortSignal.any([abort.signal, turn.signal]), signalReady)) {
+          for await (const event of adapter.watch(activeSession, AbortSignal.any([abort.signal, turn.signal]))) {
             if (live.receive(event)) void syncEpoch().catch(() => {});
             if (pendingSession && pendingSession !== activeSession) { switched = true; break; }
           }
         } catch { /* Reconnection is handled inside adapter.watch; a turn abort ends the pass. */ }
         if (abort.signal.aborted) return;
-        if (!switched && !(pendingSession && pendingSession !== activeSession)) return;
+        if (!switched && !(pendingSession && pendingSession !== activeSession)) {
+          await delay(2000, undefined, { signal: abort.signal }).catch(() => {});
+          continue;
+        }
         const next = pendingSession!; pendingSession = undefined;
         live.switchRoot(next);
         activeSession = next; active.session = next; saveJson(configPath, active); remember(active);
         turn = new AbortController();
+        // The switch is complete as soon as the active session and its journal
+        // root move; SSE readiness must not hold the Telegram reply hostage.
+        finishSwitch?.(); finishSwitch = undefined;
         console.log(`Now streaming ${next}. New chats keep streaming here.`);
+      }
+    })();
+    const heartbeat = (async () => {
+      if (agent !== 'opencode') return;
+      while (!abort.signal.aborted) {
+        try {
+          await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control), heartbeatOnly: true }, abort.signal);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) { fatal = error; stop(); return; }
+          if (error instanceof ApiError && error.status === 404) return;
+          console.error('Presence heartbeat delayed; Telegram may briefly report this laptop offline.');
+        }
+        await delay(5000, undefined, { signal: abort.signal }).catch(() => {});
       }
     })();
     const commands = (async () => {
       if (agent !== 'opencode' || (!adapter.prompt && !adapter.control)) return;
-      await observationReady;
       while (!abort.signal.aborted) {
         try {
           const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control) }, abort.signal);
           if (typeof result.text === 'string' && result.text.trim()) {
-            let ok = false, reply: string | undefined;
+            let ok = false, reply: string | undefined, format: 'html' | undefined;
             let buttons: Array<Array<{ text: string; data: string }>> | undefined;
             try {
               const text = result.text.trim();
               if (/^\/ghost(\s|$)/i.test(text)) {
                 const ghostArg = text.split(/\s+/)[1]?.toLowerCase();
-                reply = (await handleGhost(ghostArg ? text : '/ghost status', { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 4000);
-                buttons = [[{ text: '👻 Turn ON', data: '/ghost on' }, { text: '💤 Turn OFF', data: '/ghost off' }], [{ text: '🔄 Refresh', data: '/ghost status' }, { text: '← Menu', data: '/menu' }]];
+                const status = (await handleGhost(ghostArg ? text : '/ghost status', { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 3800);
+                reply = `<b>👻  GHOST MODE</b>\n<blockquote>${status.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</blockquote>\n<i>Lid closed keeps working · /ghost off restores power settings</i>`;
+                buttons = [[{ text: '👻 Turn ON', data: '/ghost on' }, { text: '💤 Turn OFF', data: '/ghost off' }], [{ text: '🔄 Refresh', data: '/ghost status' }, { text: '🎛 Menu', data: '/menu' }]];
+                format = 'html';
                 ok = true;
               } else if (text.startsWith('/') && adapter.control) {
                 const control = await adapter.control(activeSession, text, abort.signal);
                 ok = true;
-                reply = control.text.slice(0, 4000);
+                reply = control.text.slice(0, 4600);
                 buttons = control.buttons;
+                format = 'html';
                 if (control.session && control.session !== activeSession && !abort.signal.aborted) {
                   pendingSession = control.session;
+                  let connected = false;
+                  const ready = new Promise<void>(resolve => { finishSwitch = () => { connected = true; resolve(); }; });
                   turn.abort(); // Ends this watch pass; the watching loop performs the switch.
+                  await Promise.race([ready, delay(15000, undefined, { signal: abort.signal })]);
+                  if (!connected || activeSession !== control.session) { reply = undefined; ok = false; throw new Error('Session switch is still reconnecting. Check /status before sending a task.'); }
+                  await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control), heartbeatOnly: true }, abort.signal);
                 }
               } else if (adapter.prompt) {
                 await adapter.prompt(activeSession, text, abort.signal);
@@ -256,10 +280,10 @@ async function main() {
             } catch (error) {
               if (!abort.signal.aborted) {
                 console.error('A Telegram task could not be submitted to OpenCode. Send it again after checking the session.');
-                if (reply === undefined && error instanceof Error) reply = `The command could not be executed.\n${error.message}`.slice(0, 4000);
+                if (reply === undefined && error instanceof Error) { format = undefined; reply = `The command could not be executed.\n${error.message}`.slice(0, 4000); }
               }
             }
-            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}), ...(buttons ? { buttons } : {}) }, abort.signal).catch(error => { if (!(error instanceof ApiError && error.status === 404)) console.error('A command result could not be delivered to Telegram. It will not appear in the chat.', error instanceof Error ? error.message : error); });
+            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}), ...(buttons ? { buttons } : {}), ...(format ? { format } : {}) }, abort.signal).catch(error => { if (!(error instanceof ApiError && error.status === 404)) console.error('A command result could not be delivered to Telegram. It will not appear in the chat.', error instanceof Error ? error.message : error); });
           }
         } catch (error) {
           if (abort.signal.aborted) return;
@@ -291,7 +315,7 @@ async function main() {
       await watching;
     }
     finally {
-      stop(); await Promise.all([delivery, commands]).catch(() => {});
+      stop(); await Promise.all([delivery, commands, heartbeat]).catch(() => {});
       // Revocation removes all remote control, so an active Ghost Mode session must
       // restore the original power settings immediately, not at its expiry deadline.
       if (fatal instanceof ApiError && fatal.status === 401) {

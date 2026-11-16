@@ -25,7 +25,7 @@ test('typed code pairing, repeated Start, revoke and fresh pairing preserve user
   expect(await send(2, first.code)).toContain('unavailable');
   expect(await send(1, '/start')).toContain('paired, but');
   expect((await poll(first.credential)).status).toBe(200);
-  expect(await send(1, '/start')).toContain('Connected.');
+  expect(await send(1, '/start')).toContain('CONNECTED');
   expect(await send(2, 'task')).toContain('No active connection');
   await send(1, '/revoke'); expect((await poll(first.credential)).status).toBe(401);
   expect((await t.fetch('/pairings/status', { headers: { authorization: `Bearer ${first.poll}` } })).status).toBe(410);
@@ -58,6 +58,15 @@ test('a revoked saved device selection falls back to the only active owned devic
 afterEach(() => { vi.unstubAllGlobals(); delete process.env.TELEGRAM_BOT_TOKEN; delete process.env.TELEGRAM_WEBHOOK_SECRET; delete process.env.TELEGRAM_BOT_USERNAME; });
 
 describe("relay pairing state", () => {
+  test('heartbeats refresh presence without consuming a queued command', async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    await t.mutation(internal.state.importDevice, { credentialHash: 'd'.repeat(64), user: '1', chat: '1', name: 'Laptop', revoked: false });
+    const args = { credentialHash: 'd'.repeat(64), agent: 'opencode', session: 'new-session', now, controls: true };
+    await t.mutation(internal.state.takeCommand, { ...args, heartbeatOnly: true });
+    await t.mutation(internal.state.telegramCommand, { updateId: 991, user: '1', chat: '1', text: 'Next task', now });
+    expect(await t.mutation(internal.state.takeCommand, { ...args, now: now + 15000, heartbeatOnly: true })).toEqual({ authorized: true });
+    expect(await t.mutation(internal.state.takeCommand, { ...args, now: now + 15001 })).toMatchObject({ text: 'Next task' });
+  });
   test("administrator migration preserves ownership and never reactivates a revoked device", async () => {
     const t = convexTest(schema, modules);
     const args = { credentialHash: "a".repeat(64), user: "1", chat: "1", name: "laptop", revoked: false };
@@ -110,13 +119,13 @@ describe("relay pairing state", () => {
     expect(await t.mutation(internal.state.telegramCommand, { ...args, updateId: 100, user: "2", chat: "1" })).toContain("No active");
   });
 
-  test("session changes never forward an old task into the new session", async () => {
+  test("a task queued during a session switch follows the device's current session", async () => {
     const t = convexTest(schema, modules), now = Date.now();
     await t.mutation(internal.state.createPair, { tokenHash: "t", pollHash: "p", credentialHash: "c", name: "laptop", expires: now + 10000 });
     await t.mutation(internal.state.consumePair, { tokenHash: "t", chat: "1", user: "1", now });
     await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "original", now });
     await t.mutation(internal.state.telegramCommand, { updateId: 1, user: "1", chat: "1", text: "Task", now });
-    expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "different", now })).toEqual({ authorized: true });
+    expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "different", now })).toMatchObject({ text: "Task" });
   });
 
   test("webhook rejects forged requests and invalid bearer credentials", async () => {
@@ -237,11 +246,9 @@ describe("relay pairing state", () => {
     const command: any = await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "different", now });
     expect(command).toMatchObject({ authorized: true, text: "/ghost on" });
     expect(await t.mutation(internal.state.finishCommand, { credentialHash: "c", command: command.id, text: "👻 Ghost Mode is ON." })).toMatchObject({ chat: "1", text: "👻 Ghost Mode is ON." });
-    // Plain prompts still cannot cross into a different session: the mismatch poll deleted it.
+    // A prompt typed while the chat switches sessions follows the new session
+    // instead of being deleted silently.
     await t.mutation(internal.state.telegramCommand, { updateId: 3, user: "1", chat: "1", text: "Do work", now });
-    expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "unrelated", now })).toEqual({ authorized: true });
-    // Requeued, the plain prompt is delivered to the device's current session.
-    await t.mutation(internal.state.telegramCommand, { updateId: 4, user: "1", chat: "1", text: "Do work", now });
     expect(await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "unrelated", now })).toMatchObject({ text: "Do work" });
   });
 

@@ -22,7 +22,7 @@ test('assistant text is actual text, thought is expandable, end payload is not r
   const action = thought.actions[0]; assert.equal(action.kind, 'text');
   if (action.kind === 'text') {
     const html = telegramText(action);
-    assert.match(html, /<blockquote expandable>/); assert.match(html, /&lt;carefully&gt; &amp;/);
+    assert.match(html, /<blockquote>/); assert.match(html, /&lt;carefully&gt; &amp;/);
     assert.doesNotMatch(html, /internal-message-id|private-metadata|sessionID|reasoning.delta/);
   }
   const end = render(event('session.reasoning.ended', { assistantMessageID: 'internal-message-id', text: raw.data!.delta }), 1, thought.state);

@@ -1,4 +1,5 @@
 import { activityFor, type Activity } from './activity.js';
+import { activityText } from './telegram-format.js';
 import type { WidgetStatus } from './widget.js';
 export type RawEvent = { type: string; data?: Record<string, unknown>; activity?: Activity; [key: string]: unknown };
 export type Action =
@@ -11,10 +12,7 @@ export const MAX_TEXT = 3600;
 export const DOCUMENT_CHUNK = 512 * 1024;
 export const escapeHtml = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 export function telegramText(a: Extract<Action, { kind: 'text' }>): string {
-  const text = escapeHtml(a.text);
-  if (a.format === 'thought') return `<b>Thought</b>\n<blockquote expandable>${text}</blockquote>`;
-  if (a.format === 'tool') return `<b>${escapeHtml(a.title ?? 'Tool')}</b>\n<blockquote expandable>${text}</blockquote>`;
-  return text;
+  return activityText(a);
 }
 function cut(text: string, size: number): [string, string] {
   let end = Math.min(size, text.length);

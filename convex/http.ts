@@ -1,9 +1,12 @@
 import { httpRouter } from "convex/server";
+import { miniAppHtml } from "./miniapp";
+import { activityText } from "../src/telegram-format";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { pairingCode, normalizeCode, pairingInput, pairingHelp } from "../src/pairing";
 
 const http = httpRouter();
+http.route({ path: "/app", method: "GET", handler: httpAction(async () => new Response(miniAppHtml, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })) });
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const bearer = (req: Request) => /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.get("authorization") ?? "")?.[1];
 async function digest(value: string) {
@@ -105,6 +108,11 @@ http.route({ path: "/stream", method: "POST", handler: httpAction(async (ctx, re
 }) });
 
 const html = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+// Plain fallback for a Telegram HTML parse failure: keep the words, drop the markup.
+const plainText = (value: string) => value
+  .replace(/<br\s*\/?>/gi, "\n")
+  .replace(/<[^>]+>/g, "")
+  .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 const validId = (value: unknown) => typeof value === "string" && /^[\w:.-]{1,150}$/.test(value);
 function validAction(a: any): boolean {
   if (!a || typeof a !== "object" || Array.isArray(a) || Object.keys(a).some(k => !["kind", "id", "key", "text", "filename", "base64", "status", "format", "title", "epoch"].includes(k))) return false;
@@ -144,9 +152,7 @@ http.route({ path: "/activity", method: "POST", handler: httpAction(async (ctx, 
       method = claim.message === undefined ? "sendMessage" : "editMessageText";
       let text: string;
       if (a.kind === "status") text = `<b>${html(a.status.event || "Agent")} · ${html(a.status.state)}</b>` + (a.status.detail && a.status.detail !== a.status.state ? `\n${html(a.status.detail)}` : "");
-      else if (a.format === "thought") text = `<b>Thought</b>\n<blockquote expandable>${html(a.text)}</blockquote>`;
-      else if (a.format === "tool") text = `<b>${html(a.title ?? "Tool")}</b>\n<blockquote expandable>${html(a.text)}</blockquote>`;
-      else text = html(a.text);
+      else text = activityText(a);
       headers["content-type"] = "application/json";
       body = JSON.stringify({ chat_id: claim.chat, ...(claim.message === undefined ? {} : { message_id: claim.message }), text, parse_mode: "HTML", disable_notification: true, link_preview_options: { is_disabled: true } });
     }
@@ -167,7 +173,8 @@ http.route({ path: "/commands/poll", method: "POST", handler: httpAction(async (
   try { body = await smallJson(req); } catch { return json(400, { error: "Invalid request." }); }
   if (typeof body?.agent !== "string" || body.agent !== "opencode" || typeof body.session !== "string" || !body.session || body.session.length > 200) return json(400, { error: "Unsupported agent or session." });
   if (body?.controls !== undefined && typeof body.controls !== "boolean") return json(400, { error: "Unsupported agent or session." });
-  const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, controls: body.controls, now: Date.now() });
+  if (body.heartbeatOnly !== undefined && typeof body.heartbeatOnly !== 'boolean') return json(400, { error: 'Invalid heartbeat.' });
+  const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, controls: body.controls, heartbeatOnly: body.heartbeatOnly, now: Date.now() });
   if (!result.authorized) return json(401, { error: "Device is unpaired or revoked." });
   return json(200, result.text ? { text: result.text, id: result.id } : {});
 }) });
@@ -181,22 +188,40 @@ http.route({ path: "/commands/result", method: "POST", handler: httpAction(async
   try { body = await smallJson(req, 32 * 1024); } catch { return json(400, { error: "Invalid request." }); }
   const buttons = inlineKeyboard(body?.buttons);
   if (typeof body?.id !== "string" || typeof body.ok !== "boolean" || buttons === null) return json(400, { error: "Invalid result." });
+  if (body?.format !== undefined && body.format !== "html") return json(400, { error: "Invalid result." });
+  const formatted = body.format === "html";
   // Invalid Convex IDs must not expose internal errors.
   let result;
-  try { result = await ctx.runMutation(internal.state.finishCommand, { credentialHash: await digest(token), command: body.id, ...(typeof body?.text === "string" && body.text.trim() ? { text: body.text.slice(0, 4000) } : {}) }); }
+  try { result = await ctx.runMutation(internal.state.finishCommand, { credentialHash: await digest(token), command: body.id, ...(typeof body?.text === "string" && body.text.trim() ? { text: body.text.slice(0, 4600) } : {}) }); }
   catch { return json(400, { error: "Invalid result." }); }
   if (!result) return json(404, { error: "Task not found." });
   const bot = process.env.TELEGRAM_BOT_TOKEN;
   if (bot) try {
-    // Control replies are plain text (never HTML) and length-limited at 4000.
+    // Control replies are HTML cards; the client already escaped every dynamic value.
     const text = typeof result.text === "string" && result.text.trim()
       ? result.text
       : body.ok ? "Task submitted to the selected OpenCode session." : "Task could not be submitted. Check the OpenCode session and send it again.";
     const method = result.sourceMessage === undefined ? "sendMessage" : "editMessageText";
-    const payload = { chat_id: result.chat, ...(result.sourceMessage === undefined ? {} : { message_id: result.sourceMessage }), text, disable_notification: true, ...(buttons ? { reply_markup: replyMarkup(buttons) } : {}) };
-    const response = await fetch(`https://api.telegram.org/bot${bot}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(30000) });
+    const post = async (kind: string, asHtml: boolean) => {
+      const payload = {
+        chat_id: result.chat,
+        ...(kind === "editMessageText" ? { message_id: result.sourceMessage } : {}),
+        text: asHtml ? text : plainText(text),
+        disable_notification: true,
+        ...(asHtml ? { parse_mode: "HTML", link_preview_options: { is_disabled: true } } : {}),
+        ...(buttons ? { reply_markup: replyMarkup(buttons) } : {}),
+      };
+      const response = await fetch(`https://api.telegram.org/bot${bot}/${kind}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(30000) });
+      let description = "";
+      try { const parsed: any = await response.json(); description = String(parsed?.description ?? ""); } catch { /* Telegram may return no JSON. */ }
+      return { ok: response.ok, description };
+    };
+    let useHtml = formatted;
+    let sent = await post(method, useHtml);
+    // A malformed entity must never hide a command result: fall back to plain text.
+    if (!sent.ok && useHtml && /parse|entit|tag/i.test(sent.description)) { useHtml = false; sent = await post(method, false); }
     // Telegram can refuse to edit an old message; preserve the result as a new message.
-    if (!response.ok && result.sourceMessage !== undefined) await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: result.chat, text, disable_notification: true, ...(buttons ? { reply_markup: replyMarkup(buttons) } : {}) }), signal: AbortSignal.timeout(30000) });
+    if (!sent.ok && result.sourceMessage !== undefined) await post("sendMessage", useHtml);
   } catch { /* No task content or token is logged. */ }
   return json(200, { ok: true });
 }) });
@@ -212,7 +237,12 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   if (!m || m.chat?.type !== "private" || !from || from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== from.id) return json(200, { ok: true });
   const callbackData = callback?.data;
   if (callback && (typeof callback.id !== "string" || typeof callbackData !== "string" || !callbackData.startsWith('/') || new TextEncoder().encode(callbackData).length > 64)) return json(200, { ok: true });
-  const text = String(callback ? callbackData : m.text ?? "").trim().replace(/^\/(start|help|revoke)@\w+(?=\s|$)/i, '/$1'), match = pairingInput(text);
+  let submitted: string | undefined;
+  if (m.web_app_data) {
+    try { const data = JSON.parse(m.web_app_data.data); if (typeof data.text !== 'string' || !data.text.trim() || data.text.length > 4000) throw new Error(); submitted = data.text; }
+    catch { return json(400, { error: 'Invalid dashboard action.' }); }
+  }
+  const text = String(callback ? callbackData : submitted ?? m.text ?? "").trim().replace(/^\/(start|help|revoke)@\w+(?=\s|$)/i, '/$1'), match = pairingInput(text);
   if (!Number.isSafeInteger(update.update_id)) return json(400, { error: "Invalid update." });
   if (callback) {
     const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -222,7 +252,13 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   }
   let reply: string | undefined;
   let directButtons: TelegramButton[][] | undefined;
-  if (match) {
+  let directFormat: "html" | undefined;
+  if (text === '/app') {
+    const token = process.env.TELEGRAM_BOT_TOKEN;
+    if (!token) return json(503, { error: 'Bot unavailable.' });
+    const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: m.chat.id, text: 'Open your AethraLive dashboard below. Actions and results stay in this chat.', reply_markup: { keyboard: [[{ text: 'Open dashboard', web_app: { url: new URL('/app', req.url).href } }]], resize_keyboard: true, one_time_keyboard: true } }) });
+    return json(response.ok ? 200 : 502, { ok: response.ok });
+  } else if (match) {
     const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match.code ?? match.token!), code: Boolean(match.code), chat: String(m.chat.id), user: String(from.id), now: Date.now() });
     if (paired === "duplicate") return json(200, { ok: true });
     reply = paired === 'paired' ? 'AethraLive paired. Your laptop will now connect to your saved session (or choose a recent chat on first use). Keep the terminal open and wait for "Streaming", then send your task. You only need to pair once.'
@@ -238,20 +274,45 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(from.id), chat: String(m.chat.id), text, now: Date.now(), ...(callback && Number.isSafeInteger(m.message_id) ? { sourceMessage: m.message_id } : {}) }) ?? undefined;
   }
   if (callback && reply?.startsWith('Command queued for ')) reply = undefined;
-  if (reply && (text === '/start' || text === '/help')) directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Devices', data: '/devices' }]];
+  if (reply && (text === '/start' || text === '/help')) {
+    directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Devices', data: '/devices' }]];
+    // The first message a user sees should look like a product, not a log line.
+    if (reply.startsWith('Connected.')) {
+      reply = '<b>✅  CONNECTED</b>\n<blockquote>AethraLive is paired and the laptop watcher is live.\nSend a task here to continue your session.</blockquote>\n<i>Use /menu for controls · /sessions to change chats</i>';
+    } else if (reply.startsWith('Your Telegram is paired')) {
+      reply = '<b>⚠️  LAPTOP OFFLINE</b>\n<blockquote>The Telegram connection is paired, but the laptop watcher is not responding.\n\n<b>On the laptop</b>\n<code>npx aethralive</code>\nWait for <b>Streaming</b>, then send your task again.\n\nNo new QR or pairing is needed.</blockquote>\n<i>Your chat and session are preserved ↓</i>';
+    } else {
+      reply = '<b>🔌  NOT CONNECTED</b>\n<blockquote>No active laptop is paired to this chat.\n\n<b>On the laptop</b>\n<code>npx aethralive</code>\nSend the AL- code printed there into this chat.</blockquote>\n<i>Never share your pairing code · controls below ↓</i>';
+    }
+    directFormat = 'html';
+  }
   if (reply?.startsWith('Active devices:\n')) {
     const ids = [...reply.matchAll(/\n\/use ([^\s]+)/g)].map(match => match[1]);
     const names = reply.slice('Active devices:\n'.length).split('\n').filter((_, index) => index % 2 === 0);
     directButtons = ids.map((id, index) => [{ text: names[index]?.slice(0, 64) || `Device ${index + 1}`, data: `/use ${id}` }]);
-    reply = 'Active devices\nChoose which laptop receives your tasks:';
+    reply = '<b>💻  ACTIVE DEVICES</b>\n<blockquote>Choose which laptop receives your tasks.</blockquote>\n<i>Tap a device below ↓</i>';
+    directFormat = 'html';
   }
-  if (reply?.startsWith('Selected ') && text.startsWith('/use ')) directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Change device', data: '/devices' }]];
+  if (reply?.startsWith('Selected ') && text.startsWith('/use ')) {
+    directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Change device', data: '/devices' }]];
+    reply = `<b>✅  DEVICE SELECTED</b>\n<blockquote>${html(reply)}</blockquote>\n<i>Your next message goes to its active session</i>`;
+    directFormat = 'html';
+  }
   if (reply) {
     const token = process.env.TELEGRAM_BOT_TOKEN;
     if (!token) return json(503, { error: "Bot unavailable." });
     try {
       const method = callback ? 'editMessageText' : 'sendMessage';
-      const result = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: m.chat.id, ...(callback ? { message_id: m.message_id } : {}), text: reply, ...(directButtons ? { reply_markup: replyMarkup(directButtons) } : {}) }), signal: AbortSignal.timeout(30000) });
+      const send = (asHtml: boolean) => fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        chat_id: m.chat.id,
+        ...(callback ? { message_id: m.message_id } : {}),
+        text: asHtml ? reply : plainText(reply),
+        ...(asHtml ? { parse_mode: 'HTML', link_preview_options: { is_disabled: true } } : {}),
+        ...(directButtons ? { reply_markup: replyMarkup(directButtons) } : {}),
+      }), signal: AbortSignal.timeout(30000) });
+      let result = await send(directFormat === 'html');
+      // A malformed entity must never hide the connection state.
+      if (!result.ok && directFormat === 'html') result = await send(false);
       if (!result.ok) return json(502, { error: "Telegram unavailable." });
     } catch { return json(502, { error: "Telegram unavailable." }); }
   }

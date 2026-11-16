@@ -203,26 +203,32 @@ test('connect shows QR and link before agent discovery and saves pairing without
 test('watcher submits a Telegram task to the selected OpenCode session and reports the result', { timeout: 20_000 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'aethralive-prompt-'));
   const home = join(directory, 'home'); mkdirSync(home);
-  let promptPath = '', promptText = '', promptDelivery = '', reported: any, issued = false;
+  let promptPath = '', promptText = '', promptDelivery = '', reported: any, issued = 0;
+  const advertised: string[] = [];
   const relay = createServer(async (req, res) => {
     const path = new URL(req.url!, 'http://localhost').pathname;
     let raw = ''; for await (const chunk of req) raw += chunk;
     let value: unknown = { ok: true };
     if (path === '/device') value = { id: 'device', name: 'test', botUrl: 'https://t.me/test_bot' };
-    if (path === '/commands/poll') { value = issued ? {} : { id: 'task-1', text: 'Read the project' }; issued = true; }
-    if (path === '/commands/result') reported = JSON.parse(raw);
+    if (path === '/commands/poll') {
+      const body = JSON.parse(raw); advertised.push(body.session);
+      if (!body.heartbeatOnly) { value = issued === 0 ? { id: 'new-1', text: '/new' } : issued === 1 ? { id: 'task-1', text: 'Read the project' } : {}; issued++; }
+    }
+    if (path === '/commands/result') { const result = JSON.parse(raw); if (!result.ok) console.error('Fixture command failure:', result.text); if (result.id === 'task-1') reported = result; }
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value));
   });
   let source: ServerResponse | undefined;
   const opencode = createServer(async (req, res) => {
     const path = new URL(req.url!, 'http://localhost').pathname;
-    if (path === '/api/session') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [
+    if (path === '/api/session' && req.method === 'POST') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: { id: 'created', title: 'New chat', location: { directory: process.cwd() }, time: {} } })); }
+    else if (path === '/api/session/selected' || path === '/api/session/created') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: { id: path.split('/').at(-1), location: { directory: process.cwd() }, time: {} } })); }
+    else if (path === '/api/session') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [
       { id: 'child', parentID: 'selected', title: 'Subagent', location: { directory: process.cwd() }, time: { updated: 999 } },
       { id: 'elsewhere', title: 'Other project', location: { directory: join(directory, 'elsewhere') }, time: { updated: 998 } },
       { id: 'selected', title: 'test', location: { directory: process.cwd() }, time: { updated: 1 } },
     ], cursor: {} })); }
     else if (path === '/api/event') { res.writeHead(200, { 'content-type': 'text/event-stream' }); source = res; res.write(`data: ${JSON.stringify({ type: 'server.connected', data: {} })}\n\n`); }
-    else if (path === '/api/session/selected/prompt') {
+    else if (path === '/api/session/created/prompt') {
       let raw = ''; for await (const chunk of req) raw += chunk;
       promptPath = path; promptText = JSON.parse(raw).text; promptDelivery = JSON.parse(raw).delivery;
       res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'msg_test', sessionID: 'selected', time: { created: Date.now() }, type: 'user', payload: { text: promptText }, delivery: 'queue' }));
@@ -238,7 +244,9 @@ test('watcher submits a Telegram task to the selected OpenCode session and repor
     child = spawn(process.execPath, [cli, '--home', home, '--opencode-url', sourceUrl], { windowsHide: true });
     child.stdout!.on('data', chunk => { output += chunk; }); child.stderr!.on('data', chunk => { output += chunk; });
     await until(() => Boolean(reported) || child!.exitCode !== null, 'prompt result');
-    assert.equal(promptPath, '/api/session/selected/prompt', output);
+    assert.equal(promptPath, '/api/session/created/prompt', output);
+    assert.ok(advertised.includes('created'), 'relay learns the new session before the next prompt');
+    assert.equal(JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')).session, 'created');
     assert.equal(promptText, 'Read the project');
     assert.equal(promptDelivery, 'queue');
     assert.deepEqual(reported, { id: 'task-1', ok: true });
@@ -260,7 +268,7 @@ test('watcher routes a /ghost command locally and reports its reply as the task 
     let raw = ''; for await (const chunk of req) raw += chunk;
     let value: unknown = { ok: true };
     if (path === '/device') value = { id: 'device', name: 'test', botUrl: 'https://t.me/test_bot' };
-    if (path === '/commands/poll') { value = issued ? {} : { id: 'ghost-1', text: '/ghost status' }; issued = true; }
+    if (path === '/commands/poll' && !JSON.parse(raw).heartbeatOnly) { value = issued ? {} : { id: 'ghost-1', text: '/ghost status' }; issued = true; }
     if (path === '/commands/result') { reported = JSON.parse(raw); value = { ok: true }; }
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value));
   });

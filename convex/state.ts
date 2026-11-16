@@ -208,17 +208,19 @@ export const telegramCommand = internalMutation({
 // Marking a task delivered before returning it avoids executing it twice after
 // reconnect, at the cost of possible loss if the client crashes afterward.
 export const takeCommand = internalMutation({
-  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()) },
+  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()), heartbeatOnly: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
     if (!device || device.revoked) return { authorized: false as const };
     await ctx.db.patch(device._id, { lastSeen: args.now, agent: args.agent, session: args.session, ...(args.controls === undefined ? {} : { controls: args.controls }) });
+    if (args.heartbeatOnly) return { authorized: true as const };
     const command = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).first();
     if (!command) return { authorized: true as const };
-    // Slash commands may retarget the session themselves (/continue, /new), so only
-    // plain prompts are dropped on a session mismatch. Age still expires everything.
-    if (command.created < args.now - 600000 || (!command.text.startsWith("/") && command.session !== args.session)) { await ctx.db.delete(command._id); return { authorized: true as const }; }
-    await ctx.db.patch(command._id, { delivered: true });
+    // A prompt typed while /new or /sessions switches the chat must follow the
+    // device's current session. Deleting it on a session mismatch loses the task
+    // silently, which is exactly what users see when they type during a switch.
+    if (command.created < args.now - 600000) { await ctx.db.delete(command._id); return { authorized: true as const }; }
+    await ctx.db.patch(command._id, { delivered: true, session: args.session });
     return { authorized: true as const, text: command.text, id: command._id };
   },
 });
@@ -231,7 +233,7 @@ export const finishCommand = internalMutation({
     const command = await ctx.db.get(args.command);
     if (!command || command.device !== device._id || !command.delivered) return null;
     await ctx.db.delete(command._id);
-    const text = args.text === undefined ? undefined : args.text.slice(0, 4000);
+    const text = args.text === undefined ? undefined : args.text.slice(0, 4600);
     return { chat: device.chat, ...(command.sourceMessage === undefined ? {} : { sourceMessage: command.sourceMessage }), ...(text && text.trim() ? { text } : {}) };
   },
 });
