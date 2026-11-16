@@ -198,7 +198,7 @@ export function openCodeControls(client: Client) {
         : '';
       return {
         text: files.length
-          ? card('🧾', 'SESSION DIFF', `<b>${files.length} file${files.length === 1 ? '' : 's'}</b> · <b>+${total.add} −${total.del}</b>`, 'Tap refresh for the latest') + detail
+          ? card('🧾', 'SESSION DIFF', `<b>${files.length} file${files.length === 1 ? '' : 's'}</b> · <b>+${total.add} −${total.del}</b>`, undefined) + detail + '\n<i>Tap refresh for the latest</i>'
           : card('🧾', 'SESSION DIFF', 'No changes in this session.', 'Tap refresh to check again'),
         buttons: [[{ text: '🔄 Refresh', data: '/diff' }], back()],
       };

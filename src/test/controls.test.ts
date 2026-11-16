@@ -27,6 +27,23 @@ test('Telegram controls expose paginated native buttons and opaque model actions
   assert.deepEqual(selected, { providerID: 'provider-with-a-long-name', id: 'model-8' });
 });
 
+test('session titles and paths cannot inject Telegram HTML', async () => {
+  const client: any = {
+    session: {
+      get: async () => ({ id: 's', title: '<b>&x</b>', location: { directory: 'C:/a<b>&c' }, time: {} }),
+      list: async () => ({ data: [{ id: 's', title: '<b>&x</b>' }], cursor: {} }),
+      diff: async () => [{ file: 'a<b>.ts', additions: 1, deletions: 0, patch: '+<i>tag</i>' }],
+    },
+  };
+  const control = openCodeControls(client), signal = new AbortController().signal;
+  for (const command of ['/sessions', '/status', '/diff']) {
+    const result = await control('s', command, signal);
+    assert.ok(!result.text.includes('<b>&x</b>'), `${command} leaked an unescaped title`);
+    assert.ok(!result.text.includes('a<b>'), `${command} leaked an unescaped path or filename`);
+    assert.match(result.text, /&lt;|&amp;/, `${command} should contain escaped values`);
+  }
+});
+
 test('Stop requires a button confirmation', async () => {
   let interrupted = false;
   const client: any = { session: { interrupt: async () => { interrupted = true; } } };
