@@ -282,7 +282,7 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     } else if (reply.startsWith('Your Telegram is paired')) {
       reply = '<b>⚠️  LAPTOP OFFLINE</b>\n<blockquote>The Telegram connection is paired, but the laptop watcher is not responding.\n\n<b>On the laptop</b>\n<code>npx aethralive</code>\nWait for <b>Streaming</b>, then send your task again.\n\nNo new QR or pairing is needed.</blockquote>\n<i>Your chat and session are preserved ↓</i>';
     } else {
-      reply = '<b>🔌  NOT CONNECTED</b>\n<blockquote>No active laptop is paired to this chat.\n\n<b>On the laptop</b>\n<code>npx aethralive</code>\nSend the AL- code printed there into this chat.</blockquote>\n<i>Never share your pairing code · controls below ↓</i>';
+      reply = '<b>🔌  NOT CONNECTED</b>\n<blockquote>No active laptop is paired to this chat.\n\n<b>On the laptop</b>\n<code>npx aethralive</code>\nSend the AL- code printed there into this chat.\n\n<b>Your chats continue exactly where they left off.</b></blockquote>\n<i>Never share your pairing code · controls below ↓</i>';
     }
     directFormat = 'html';
   }
@@ -297,6 +297,18 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Change device', data: '/devices' }]];
     reply = `<b>✅  DEVICE SELECTED</b>\n<blockquote>${html(reply)}</blockquote>\n<i>Your next message goes to its active session</i>`;
     directFormat = 'html';
+  }
+  if (reply && directFormat === undefined) {
+    if (reply.startsWith('Task queued')) {
+      reply = `<b>✅  TASK SENT</b>\n<blockquote>${html(reply)}\nProgress will stream here while the agent works.</blockquote>`;
+      directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '📊 Status', data: '/status' }]];
+      directFormat = 'html';
+    } else if (!reply.startsWith('Command queued')) {
+      // Revoke confirmations, invalid codes and offline diagnostics get the same
+      // card treatment as the watcher's control replies.
+      reply = `<b>💬  AETHRALIVE</b>\n<blockquote>${html(reply)}</blockquote>`;
+      directFormat = 'html';
+    }
   }
   if (reply) {
     const token = process.env.TELEGRAM_BOT_TOKEN;

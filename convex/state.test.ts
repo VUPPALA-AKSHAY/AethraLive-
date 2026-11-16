@@ -27,9 +27,16 @@ test('typed code pairing, repeated Start, revoke and fresh pairing preserve user
   expect((await poll(first.credential)).status).toBe(200);
   expect(await send(1, '/start')).toContain('CONNECTED');
   expect(await send(2, 'task')).toContain('No active connection');
-  await send(1, '/revoke'); expect((await poll(first.credential)).status).toBe(401);
+  const revokedReply = await send(1, '/revoke');
+  expect(revokedReply).toContain('revoked');
+  expect(revokedReply.startsWith('<b>')).toBe(true);
+  expect((await poll(first.credential)).status).toBe(401);
   expect((await t.fetch('/pairings/status', { headers: { authorization: `Bearer ${first.poll}` } })).status).toBe(410);
   expect(await send(1, first.code)).toContain('revoked');
+  // A bare Start after revoke must give the command and promise the same chats.
+  const afterRevoke = await send(1, '/start');
+  expect(afterRevoke).toContain('npx aethralive');
+  expect(afterRevoke).toContain('continue exactly where they left off');
   const second = await pair(); expect(await send(1, '/pair ' + second.code)).toContain('paired');
   await poll(second.credential);
   expect(await send(1, 'continue working')).toContain('queued');
