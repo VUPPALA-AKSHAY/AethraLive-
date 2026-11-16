@@ -166,8 +166,21 @@ describe("relay pairing state", () => {
     await telegram(4, 1, "/models");
     const large: any = await (await poll()).json();
     expect(large).toMatchObject({ text: "/models" });
-    const largeResult = await t.fetch("/commands/result", { method: "POST", headers, body: JSON.stringify({ id: large.id, ok: true, text: "x\n".repeat(2000) }) });
+    const largeResult = await t.fetch("/commands/result", { method: "POST", headers, body: JSON.stringify({ id: large.id, ok: true, text: "x\n".repeat(2000), buttons: [[{ text: "Next", data: "/models 2" }]] }) });
     expect(largeResult.status).toBe(200);
+    expect(JSON.parse(calls.at(-1).body).reply_markup.inline_keyboard[0][0]).toEqual({ text: "Next", callback_data: "/models 2" });
+
+    const callback = await t.fetch("/telegram/webhook", { method: "POST", headers: { "x-telegram-bot-api-secret-token": "test-secret" }, body: JSON.stringify({ update_id: 5, callback_query: { id: "callback-1", from: { id: 1, is_bot: false }, data: "/models 2", message: { message_id: 99, chat: { id: 1, type: "private" } } } }) });
+    expect(callback.status).toBe(200);
+    expect(calls.some(call => call.url.endsWith('/answerCallbackQuery'))).toBe(true);
+    const callbackCommand: any = await (await poll()).json();
+    expect(callbackCommand.text).toBe('/models 2');
+    const invalid = await t.fetch("/commands/result", { method: "POST", headers, body: JSON.stringify({ id: callbackCommand.id, ok: true, buttons: [[{ text: "Bad", data: "x".repeat(65) }]] }) });
+    expect(invalid.status).toBe(400);
+    const edited = await t.fetch("/commands/result", { method: "POST", headers, body: JSON.stringify({ id: callbackCommand.id, ok: true, text: "Page two", buttons: [[{ text: "Previous", data: "/models 1" }]] }) });
+    expect(edited.status).toBe(200);
+    expect(calls.at(-1).url).toMatch(/editMessageText$/);
+    expect(JSON.parse(calls.at(-1).body).message_id).toBe(99);
   });
 
   test("multiple devices require an explicit choice and selection cannot cross users", async () => {

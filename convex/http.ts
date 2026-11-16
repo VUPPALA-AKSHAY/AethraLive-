@@ -33,6 +33,25 @@ async function smallJson(req: Request, max = 4096) {
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return JSON.parse(new TextDecoder().decode(bytes));
 }
+type TelegramButton = { text: string; data: string };
+function inlineKeyboard(value: unknown): TelegramButton[][] | undefined | null {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 20) return null;
+  const rows: TelegramButton[][] = [];
+  for (const row of value) {
+    if (!Array.isArray(row) || row.length < 1 || row.length > 4) return null;
+    const buttons: TelegramButton[] = [];
+    for (const button of row) {
+      if (!button || typeof button !== "object" || Object.keys(button).some(key => !["text", "data"].includes(key))) return null;
+      const text = (button as any).text, data = (button as any).data;
+      if (typeof text !== "string" || !text.trim() || text.length > 80 || typeof data !== "string" || new TextEncoder().encode(data).length < 1 || new TextEncoder().encode(data).length > 64) return null;
+      buttons.push({ text, data });
+    }
+    rows.push(buttons);
+  }
+  return rows;
+}
+const replyMarkup = (buttons: TelegramButton[][] | undefined) => buttons ? { inline_keyboard: buttons.map(row => row.map(button => ({ text: button.text, callback_data: button.data }))) } : undefined;
 
 http.route({ path: "/health", method: "GET", handler: httpAction(async () => json(200, { ok: true })) });
 
@@ -160,7 +179,8 @@ http.route({ path: "/commands/result", method: "POST", handler: httpAction(async
   // Replies are up to 4000 characters; JSON escaping can triple that, so the
   // default 4096-byte body limit would silently reject large results like /models.
   try { body = await smallJson(req, 32 * 1024); } catch { return json(400, { error: "Invalid request." }); }
-  if (typeof body?.id !== "string" || typeof body.ok !== "boolean") return json(400, { error: "Invalid result." });
+  const buttons = inlineKeyboard(body?.buttons);
+  if (typeof body?.id !== "string" || typeof body.ok !== "boolean" || buttons === null) return json(400, { error: "Invalid result." });
   // Invalid Convex IDs must not expose internal errors.
   let result;
   try { result = await ctx.runMutation(internal.state.finishCommand, { credentialHash: await digest(token), command: body.id, ...(typeof body?.text === "string" && body.text.trim() ? { text: body.text.slice(0, 4000) } : {}) }); }
@@ -172,7 +192,11 @@ http.route({ path: "/commands/result", method: "POST", handler: httpAction(async
     const text = typeof result.text === "string" && result.text.trim()
       ? result.text
       : body.ok ? "Task submitted to the selected OpenCode session." : "Task could not be submitted. Check the OpenCode session and send it again.";
-    await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: result.chat, text, disable_notification: true }), signal: AbortSignal.timeout(30000) });
+    const method = result.sourceMessage === undefined ? "sendMessage" : "editMessageText";
+    const payload = { chat_id: result.chat, ...(result.sourceMessage === undefined ? {} : { message_id: result.sourceMessage }), text, disable_notification: true, ...(buttons ? { reply_markup: replyMarkup(buttons) } : {}) };
+    const response = await fetch(`https://api.telegram.org/bot${bot}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(30000) });
+    // Telegram can refuse to edit an old message; preserve the result as a new message.
+    if (!response.ok && result.sourceMessage !== undefined) await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: result.chat, text, disable_notification: true, ...(buttons ? { reply_markup: replyMarkup(buttons) } : {}) }), signal: AbortSignal.timeout(30000) });
   } catch { /* No task content or token is logged. */ }
   return json(200, { ok: true });
 }) });
@@ -182,31 +206,52 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   if (!expected || req.headers.get("x-telegram-bot-api-secret-token") !== expected) return json(401, { error: "Invalid webhook secret." });
   let update: any;
   try { update = await smallJson(req, 65536); } catch { return json(400, { error: "Invalid JSON." }); }
-  const m = update?.message;
-  if (!m || m.chat?.type !== "private" || !m.from || m.from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== m.from.id) return json(200, { ok: true });
-  const text = String(m.text ?? "").trim().replace(/^\/(start|help|revoke)@\w+(?=\s|$)/i, '/$1'), match = pairingInput(text);
+  const callback = update?.callback_query;
+  const m = callback?.message ?? update?.message;
+  const from = callback?.from ?? m?.from;
+  if (!m || m.chat?.type !== "private" || !from || from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== from.id) return json(200, { ok: true });
+  const callbackData = callback?.data;
+  if (callback && (typeof callback.id !== "string" || typeof callbackData !== "string" || !callbackData.startsWith('/') || new TextEncoder().encode(callbackData).length > 64)) return json(200, { ok: true });
+  const text = String(callback ? callbackData : m.text ?? "").trim().replace(/^\/(start|help|revoke)@\w+(?=\s|$)/i, '/$1'), match = pairingInput(text);
   if (!Number.isSafeInteger(update.update_id)) return json(400, { error: "Invalid update." });
+  if (callback) {
+    const token = process.env.TELEGRAM_BOT_TOKEN;
+    if (!token) return json(503, { error: "Bot unavailable." });
+    try { await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ callback_query_id: callback.id }), signal: AbortSignal.timeout(30000) }); }
+    catch { /* Processing still continues; Telegram may retry the update. */ }
+  }
   let reply: string | undefined;
+  let directButtons: TelegramButton[][] | undefined;
   if (match) {
-    const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match.code ?? match.token!), code: Boolean(match.code), chat: String(m.chat.id), user: String(m.from.id), now: Date.now() });
+    const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match.code ?? match.token!), code: Boolean(match.code), chat: String(m.chat.id), user: String(from.id), now: Date.now() });
     if (paired === "duplicate") return json(200, { ok: true });
     reply = paired === 'paired' ? 'AethraLive paired. Your laptop will now connect to your saved session (or choose a recent chat on first use). Keep the terminal open and wait for "Streaming", then send your task. You only need to pair once.'
       : paired === 'already' ? 'This code already connected your laptop to this Telegram account. Keep npx aethralive running; send /start to check connection status.'
       : paired === 'limited' ? 'Too many code attempts. Wait one minute and try the code shown on your laptop.'
       : 'This code is expired, revoked, or unavailable. Use the latest code shown in your running laptop terminal. If it has stopped, run npx aethralive again.';
   } else if (text === "/revoke") {
-    const revoked = await ctx.runMutation(internal.state.revokeUserUpdate, { updateId: update.update_id, user: String(m.from.id) });
+    const revoked = await ctx.runMutation(internal.state.revokeUserUpdate, { updateId: update.update_id, user: String(from.id) });
     if (!revoked) return json(200, { ok: true });
     reply = "All your AethraLive devices have been revoked. Any active Ghost Mode session restores the laptop's original power settings automatically within seconds.";
   } else if (/^\/(?:pair|start)\s|^AL-/i.test(text)) reply = 'The pairing code was not recognized. Copy the complete AL- code from your laptop.\n' + pairingHelp;
   else if (text) {
-    reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(m.from.id), chat: String(m.chat.id), text, now: Date.now() }) ?? undefined;
+    reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(from.id), chat: String(m.chat.id), text, now: Date.now(), ...(callback && Number.isSafeInteger(m.message_id) ? { sourceMessage: m.message_id } : {}) }) ?? undefined;
   }
+  if (callback && reply?.startsWith('Command queued for ')) reply = undefined;
+  if (reply && (text === '/start' || text === '/help')) directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Devices', data: '/devices' }]];
+  if (reply?.startsWith('Active devices:\n')) {
+    const ids = [...reply.matchAll(/\n\/use ([^\s]+)/g)].map(match => match[1]);
+    const names = reply.slice('Active devices:\n'.length).split('\n').filter((_, index) => index % 2 === 0);
+    directButtons = ids.map((id, index) => [{ text: names[index]?.slice(0, 64) || `Device ${index + 1}`, data: `/use ${id}` }]);
+    reply = 'Active devices\nChoose which laptop receives your tasks:';
+  }
+  if (reply?.startsWith('Selected ') && text.startsWith('/use ')) directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Change device', data: '/devices' }]];
   if (reply) {
     const token = process.env.TELEGRAM_BOT_TOKEN;
     if (!token) return json(503, { error: "Bot unavailable." });
     try {
-      const result = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: m.chat.id, text: reply }), signal: AbortSignal.timeout(30000) });
+      const method = callback ? 'editMessageText' : 'sendMessage';
+      const result = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: m.chat.id, ...(callback ? { message_id: m.message_id } : {}), text: reply, ...(directButtons ? { reply_markup: replyMarkup(directButtons) } : {}) }), signal: AbortSignal.timeout(30000) });
       if (!result.ok) return json(502, { error: "Telegram unavailable." });
     } catch { return json(502, { error: "Telegram unavailable." }); }
   }

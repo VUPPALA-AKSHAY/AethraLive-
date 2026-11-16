@@ -166,7 +166,7 @@ export const finish = internalMutation({
 // Accept Telegram tasks only from the owner of an active paired device. The update id
 // and queue write commit together so webhook retries cannot submit a task twice.
 export const telegramCommand = internalMutation({
-  args: { updateId: v.number(), user: v.string(), chat: v.string(), text: v.string(), now: v.number() },
+  args: { updateId: v.number(), user: v.string(), chat: v.string(), text: v.string(), now: v.number(), sourceMessage: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const previous = await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique();
     if (previous) return null;
@@ -191,7 +191,7 @@ export const telegramCommand = internalMutation({
       if (device.controls !== true) return `${device.name} is running an older aethralive without remote commands. On the laptop run: npm install -g aethralive@latest, then start it again.`;
       const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
       if (pending.length >= 10) return "The device task queue is full. Try again later.";
-      await ctx.db.insert("commands", { device: device._id, session: device.session, text: args.text, created: args.now, delivered: false });
+      await ctx.db.insert("commands", { device: device._id, session: device.session, text: args.text, created: args.now, delivered: false, ...(args.sourceMessage === undefined ? {} : { sourceMessage: args.sourceMessage }) });
       return `Command queued for ${device.name}.`;
     }
     if (!args.text.trim() || args.text.length > 4000) return "Task must contain 1–4000 characters.";
@@ -232,7 +232,7 @@ export const finishCommand = internalMutation({
     if (!command || command.device !== device._id || !command.delivered) return null;
     await ctx.db.delete(command._id);
     const text = args.text === undefined ? undefined : args.text.slice(0, 4000);
-    return { chat: device.chat, ...(text && text.trim() ? { text } : {}) };
+    return { chat: device.chat, ...(command.sourceMessage === undefined ? {} : { sourceMessage: command.sourceMessage }), ...(text && text.trim() ? { text } : {}) };
   },
 });
 

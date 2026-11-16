@@ -14,5 +14,5 @@ export default defineSchema({
   locks: defineTable({ device: v.id("devices"), owner: v.string(), expires: v.number() }).index("by_device", ["device"]),
   updates: defineTable({ updateId: v.number(), completed: v.boolean() }).index("by_update", ["updateId"]),
   selections: defineTable({ user: v.string(), device: v.id("devices") }).index("by_user", ["user"]),
-  commands: defineTable({ device: v.id("devices"), session: v.string(), text: v.string(), created: v.number(), delivered: v.boolean() }).index("by_device", ["device", "delivered", "created"]).index("by_created", ["created"]),
+  commands: defineTable({ device: v.id("devices"), session: v.string(), text: v.string(), created: v.number(), delivered: v.boolean(), sourceMessage: v.optional(v.number()) }).index("by_device", ["device", "delivered", "created"]).index("by_created", ["created"]),
 });

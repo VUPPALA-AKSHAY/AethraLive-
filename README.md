@@ -42,6 +42,7 @@ Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiv
 - **Full output attachments** — large tool outputs become `.txt` attachments with the actual content; files over 512 KiB split into byte parts.
 - **Automatic pause** — interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation; the next `Running` event resumes delivery.
 - **Two-way prompting** — send the next task from Telegram to your selected OpenCode session (OpenCode only).
+- **Native Telegram controls** — the `/` command menu and menu button open paginated inline keyboards for sessions, devices, agents, models, project commands, permissions, forms and Ghost Mode. Button navigation edits one message instead of posting raw command lists.
 - **Multi-device support** — `/devices` and `/use <device-id>` resolve ambiguity across active devices.
 - **Ghost Mode (Windows)** — keep the laptop awake with the lid closed, reversible, with recovery agent.
 - **Status widgets** — native private status cards with expandable session details; automatic fallback.
@@ -67,7 +68,7 @@ Already paired? The next run resumes without another QR. After `/revoke`, run `n
 
 If Telegram links do not open, search for **@AethraLiveBot** inside Telegram and paste the AL- code; no browser is needed. `/start` reports whether you are connected, paired but offline, or need to pair. On upgrading an existing installation, use `npx aethralive@latest` (inside a source checkout, build the updated source with `npm.cmd run build`).
 
-With multiple active devices, send `/devices` and choose one with `/use <device-id>`.
+With multiple active devices, send `/devices` and tap the device button. `/menu` opens the full native control panel; long model/session lists use Previous and Next buttons.
 
 > End users do **not** need a bot token, a separate bot, a server, or a relay URL. Codex and JSONL currently support **viewing activity only**; Telegram task submission is implemented for OpenCode.
 
@@ -281,7 +282,7 @@ The relay holds the bot token and determines the recipient from the authenticate
 
 Use one always-on Node process behind HTTPS, with persistent SQLite storage configured through `AETHRALIVE_DB`. Set `AETHRALIVE_HOST=0.0.0.0` only inside the intended private container/network and proxy it securely. CLI remote URLs must use HTTPS. Monitor `/health`, disk space and sanitized logs. Disable request-body/Authorization logging at the proxy. The relay caps JSON requests at 2 MiB and queued operations at 100.
 
-Polling is the development default. For webhooks, set `TELEGRAM_MODE=webhook`, generate `TELEGRAM_WEBHOOK_SECRET` (32–256 URL-safe characters), and explicitly register `/telegram/webhook` through Telegram's `setWebhook` with the same `secret_token` and `allowed_updates: ["message"]`. Polling refuses to run while a webhook exists. Back up SQLite using SQLite-aware backup or a stopped process.
+Polling is the development default. For webhooks, set `TELEGRAM_MODE=webhook`, generate `TELEGRAM_WEBHOOK_SECRET` (32–256 URL-safe characters), and explicitly register `/telegram/webhook` through Telegram's `setWebhook` with the same `secret_token` and `allowed_updates: ["message", "callback_query"]`. Callback queries must be acknowledged with `answerCallbackQuery`. Polling refuses to run while a webhook exists. Back up SQLite using SQLite-aware backup or a stopped process.
 
 ```powershell
 npm.cmd test

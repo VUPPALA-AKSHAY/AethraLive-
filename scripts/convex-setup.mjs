@@ -71,7 +71,7 @@ try {
       if (!response.ok) throw new Error('Imported local pairing is unavailable.');
       device = await response.json();
     }
-    await telegram('setWebhook', { url: origin + '/telegram/webhook', secret_token: state.webhookSecret, allowed_updates: ['message'], drop_pending_updates: false });
+    await telegram('setWebhook', { url: origin + '/telegram/webhook', secret_token: state.webhookSecret, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false });
     const current = await telegram('getWebhookInfo');
     if (current.url !== origin + '/telegram/webhook') throw new Error('Webhook verification failed.');
     if (config && device) {
@@ -79,6 +79,13 @@ try {
       saveJson(configPath, { ...config, relay: origin, device: device.id, botUrl: device.botUrl });
     }
     console.log('Telegram webhook and existing local pairing now use Convex.');
+  } else if (mode === 'webhook') {
+    const state = readJson(statePath, {});
+    if (!state.webhookSecret) throw new Error('Run configure first.');
+    await telegram('setWebhook', { url: origin + '/telegram/webhook', secret_token: state.webhookSecret, allowed_updates: ['message', 'callback_query'], drop_pending_updates: false });
+    const current = await telegram('getWebhookInfo');
+    if (current.url !== origin + '/telegram/webhook' || !current.allowed_updates?.includes('callback_query')) throw new Error('Webhook verification failed.');
+    console.log('Telegram webhook now accepts messages and native button callbacks.');
   } else if (mode === 'rollback') {
     assertStopped();
     const state = readJson(statePath, {});
@@ -88,7 +95,7 @@ try {
     await telegram('deleteWebhook', { drop_pending_updates: false });
     saveJson(join(root, 'config.json'), backup);
     console.log('Previous local pairing restored. Start one local polling relay and then the watcher.');
-  } else throw new Error('Use configure, import, activate, or rollback.');
+  } else throw new Error('Use configure, import, activate, webhook, or rollback.');
 } catch (error) {
   console.error(error instanceof Error && !/https?:|Bearer|bot[0-9]/.test(error.message) ? error.message : 'Setup failed.');
   process.exitCode = 1;

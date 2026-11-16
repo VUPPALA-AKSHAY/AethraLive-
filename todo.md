@@ -1,5 +1,7 @@
 # AethraLive: Convex and two-way Telegram work
 
+- [x] Implement Telegram-native inline menus, pagination, callback acknowledgement, same-message navigation, compact action IDs, confirmations, device buttons, form choices, bot menu/profile configuration and isolation tests for release 0.3.5.
+
 ## Pairing and reconnect repair — 2026-11-16
 
 - [x] Trace supplied logs: pairing succeeded, but the old CLI waited at a 400+ session picker before registering a prompt-capable device.

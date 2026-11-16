@@ -231,15 +231,19 @@ async function main() {
           const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control) }, abort.signal);
           if (typeof result.text === 'string' && result.text.trim()) {
             let ok = false, reply: string | undefined;
+            let buttons: Array<Array<{ text: string; data: string }>> | undefined;
             try {
               const text = result.text.trim();
               if (/^\/ghost(\s|$)/i.test(text)) {
-                reply = (await handleGhost(text, { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 4000);
+                const ghostArg = text.split(/\s+/)[1]?.toLowerCase();
+                reply = (await handleGhost(ghostArg ? text : '/ghost status', { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 4000);
+                buttons = [[{ text: '👻 Turn ON', data: '/ghost on' }, { text: '💤 Turn OFF', data: '/ghost off' }], [{ text: '🔄 Refresh', data: '/ghost status' }, { text: '← Menu', data: '/menu' }]];
                 ok = true;
               } else if (text.startsWith('/') && adapter.control) {
                 const control = await adapter.control(activeSession, text, abort.signal);
                 ok = true;
                 reply = control.text.slice(0, 4000);
+                buttons = control.buttons;
                 if (control.session && control.session !== activeSession && !abort.signal.aborted) {
                   pendingSession = control.session;
                   turn.abort(); // Ends this watch pass; the watching loop performs the switch.
@@ -255,7 +259,7 @@ async function main() {
                 if (reply === undefined && error instanceof Error) reply = `The command could not be executed.\n${error.message}`.slice(0, 4000);
               }
             }
-            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}) }, abort.signal).catch(error => { if (!(error instanceof ApiError && error.status === 404)) console.error('A command result could not be delivered to Telegram. It will not appear in the chat.', error instanceof Error ? error.message : error); });
+            if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}), ...(buttons ? { buttons } : {}) }, abort.signal).catch(error => { if (!(error instanceof ApiError && error.status === 404)) console.error('A command result could not be delivered to Telegram. It will not appear in the chat.', error instanceof Error ? error.message : error); });
           }
         } catch (error) {
           if (abort.signal.aborted) return;
