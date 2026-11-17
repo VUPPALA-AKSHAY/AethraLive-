@@ -20,6 +20,14 @@ export function openCodeActivity(raw: { type: string; data?: Record<string, unkn
   }
   if (type.startsWith('session.tool.')) {
     if (type.includes('input.delta') || type.includes('input.ended') || type.endsWith('progress')) return;
+    if (string(d.name) === 'question' && d.input && typeof d.input === 'object') {
+      const questions = (d.input as Record<string, unknown>).questions;
+      if (Array.isArray(questions)) return { ...a, kind: 'tool', title: 'Questions', state: type.endsWith('success') ? 'Completed' : type.endsWith('failed') ? 'Failed' : 'Running', input: questions.map(q => {
+        if (!q || typeof q !== 'object') return readable(q);
+        const choices = Array.isArray(q.options) ? q.options.map((option: any, i: number) => `${i + 1}. ${string(option.label) || readable(option)}${option.description ? ` — ${string(option.description)}` : ''}`).join('\n') : '';
+        return [string(q.question), choices].filter(Boolean).join('\n');
+      }).join('\n\n'), text: type.endsWith('success') ? readable(d.content) : 'Use /questions to answer in this chat.' };
+    }
     return { ...a, kind: 'tool', title: string(d.name), input: d.input === undefined ? undefined : readable(d.input), text: type.endsWith('success') ? readable(d.content) : type.endsWith('failed') ? readable(d.error) : undefined, state: type.endsWith('success') ? 'Completed' : type.endsWith('failed') ? 'Failed' : type.endsWith('called') ? 'Running' : 'Preparing' };
   }
   const status = d.status as Record<string, unknown> | undefined;

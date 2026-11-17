@@ -1,6 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openCodeControls } from '../controls.js';
+import { cleanUi } from '../display.js';
+
+test('skills and MCP buttons execute only live, validated adapter capabilities', async () => {
+  const calls: unknown[] = [];
+  const client: any = {
+    session: { get: async () => ({ location: { directory: 'C:/project' } }), skill: async (v: unknown) => { calls.push(v); } },
+    skill: { list: async () => ({ data: [{ id: 'skill-long-id', name: 'Review' }] }) },
+    mcp: { list: async () => ({ data: [{ name: 'docs', status: { status: 'disabled' } }] }), connect: async (v: unknown) => { calls.push(v); } },
+  };
+  const control = openCodeControls(client), signal = new AbortController().signal;
+  const skills = await control('s', '/skills', signal);
+  await control('s', skills.buttons![0][0].data, signal);
+  assert.deepEqual(calls.shift(), { sessionID: 's', id: 'skill-long-id' });
+  const mcps = await control('s', '/mcps', signal);
+  await control('s', mcps.buttons![0][0].data, signal);
+  assert.deepEqual(calls.shift(), { server: 'docs', location: { directory: 'C:/project' } });
+  await control('s', '/mcp_connect missing', signal);
+  await control('s', '/skill missing', signal);
+  assert.equal(calls.length, 0);
+  const restarted = openCodeControls(client);
+  assert.match((await restarted('s', skills.buttons![0][0].data, signal)).text, /EXPIRED/);
+});
+
+test('commands remain discoverable without custom project commands and UI decoration is removed', async () => {
+  const control = openCodeControls({ session: {} } as any);
+  const result = await control('s', '/commands', new AbortController().signal);
+  assert.match(result.text, /available/);
+  assert.equal(result.buttons![0].length, 2);
+  assert.equal(cleanUi('🧠 Models'), 'Models');
+  assert.equal(cleanUi('✅ Confirm'), 'Confirm');
+});
 
 test('Telegram controls expose paginated native buttons and opaque model actions', async () => {
   let selected: any;
@@ -17,7 +48,8 @@ test('Telegram controls expose paginated native buttons and opaque model actions
   assert.ok(menu.buttons?.flat().some(button => button.data === '/models'));
   const first = await control('s', '/models', signal);
   assert.match(first.text, /page 1\/2/);
-  assert.equal(first.buttons?.filter(row => row[0]?.data.startsWith('/pick ')).length, 8);
+  assert.equal(first.buttons?.filter(row => row[0]?.data.startsWith('/pick ')).length, 4);
+  assert.ok(first.buttons?.filter(row => row[0]?.data.startsWith('/pick ')).every(row => row.length === 2));
   assert.ok(first.buttons?.flat().every(button => Buffer.byteLength(button.data) <= 64));
   const next = first.buttons!.flat().find(button => button.data === '/models 2')!;
   const second = await control('s', next.data, signal);

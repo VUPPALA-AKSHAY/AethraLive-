@@ -14,6 +14,8 @@ import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
 import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
 import type { Action } from './protocol.js';
 import { printBanner } from './banner.js';
+import { cleanUi } from './display.js';
+import { activityFor } from './activity.js';
 
 type Config = { relay: string; credential: string; device: string; journal: string; session?: string; agent?: string; botUrl?: string };
 class ApiError extends Error { constructor(public status: number, message: string, public retryAfter = 1) { super(message); } }
@@ -191,6 +193,9 @@ async function main() {
       }
     }
     const active = config;
+    const displayPath = join(directory, 'display.json');
+    const display = readJson(displayPath, { columns: 2, cards: true });
+    let agentWorking = false;
     active.session = session; active.agent = agent; saveJson(configPath, active); remember(active);
     const journal = new Journal(join(directory, active.journal));
     const live = new LiveQueue(journal, session!);
@@ -208,6 +213,8 @@ async function main() {
         let switched = false;
         try {
           for await (const event of adapter.watch(activeSession, AbortSignal.any([abort.signal, turn.signal]))) {
+            const observed = activityFor(event);
+            if (observed?.kind === 'status' && observed.session === activeSession) agentWorking = ['Running', 'Retrying'].includes(observed.state ?? '');
             if (live.receive(event)) void syncEpoch().catch(() => {});
             if (pendingSession && pendingSession !== activeSession) { switched = true; break; }
           }
@@ -218,6 +225,7 @@ async function main() {
           continue;
         }
         const next = pendingSession!; pendingSession = undefined;
+        agentWorking = false;
         live.switchRoot(next);
         activeSession = next; active.session = next; saveJson(configPath, active); remember(active);
         turn = new AbortController();
@@ -231,13 +239,13 @@ async function main() {
       if (agent !== 'opencode') return;
       while (!abort.signal.aborted) {
         try {
-          await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control), heartbeatOnly: true }, abort.signal);
+          await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control), heartbeatOnly: true, typing: agentWorking }, abort.signal);
         } catch (error) {
           if (error instanceof ApiError && error.status === 401) { fatal = error; stop(); return; }
           if (error instanceof ApiError && error.status === 404) return;
           console.error('Presence heartbeat delayed; Telegram may briefly report this laptop offline.');
         }
-        await delay(5000, undefined, { signal: abort.signal }).catch(() => {});
+        await delay(4000, undefined, { signal: abort.signal }).catch(() => {});
       }
     })();
     const commands = (async () => {
@@ -250,7 +258,17 @@ async function main() {
             let buttons: Array<Array<{ text: string; data: string }>> | undefined;
             try {
               const text = result.text.trim();
-              if (/^\/ghost(\s|$)/i.test(text)) {
+              if (/^\/(settings|ui)(\s|$)/i.test(text)) {
+                const option = text.split(/\s+/)[1];
+                if (option === 'one') display.columns = 1;
+                if (option === 'two') display.columns = 2;
+                if (option === 'plain') display.cards = false;
+                if (option === 'cards') display.cards = true;
+                saveJson(displayPath, display);
+                reply = `Display settings\nModels: ${display.columns} per row\nControls: ${display.cards ? 'formatted cards' : 'plain text'}\nChat colours and fonts are controlled in Telegram settings.\nOther views: /menu, /questions, /app`;
+                buttons = [[{ text: 'One per row', data: '/ui one' }, { text: 'Two per row', data: '/ui two' }], [{ text: 'Plain text', data: '/ui plain' }, { text: 'Formatted cards', data: '/ui cards' }]];
+                ok = true;
+              } else if (/^\/ghost(\s|$)/i.test(text)) {
                 const ghostArg = text.split(/\s+/)[1]?.toLowerCase();
                 const status = (await handleGhost(ghostArg ? text : '/ghost status', { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 3800);
                 reply = `<b>👻  GHOST MODE</b>\n<blockquote>${status.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</blockquote>\n<i>Lid closed keeps working · /ghost off restores power settings</i>`;
@@ -262,6 +280,7 @@ async function main() {
                 ok = true;
                 reply = control.text.slice(0, 4600);
                 buttons = control.buttons;
+                if (buttons && display.columns === 1 && /^\/(models|model)(\s|$)/.test(text)) buttons = buttons.flat().map(button => [button]);
                 format = 'html';
                 if (control.session && control.session !== activeSession && !abort.signal.aborted) {
                   pendingSession = control.session;
@@ -283,6 +302,9 @@ async function main() {
                 if (reply === undefined && error instanceof Error) { format = undefined; reply = `The command could not be executed.\n${error.message}`.slice(0, 4000); }
               }
             }
+            if (reply) reply = cleanUi(reply);
+            if (buttons) buttons = buttons.map(row => row.map(button => ({ ...button, text: cleanUi(button.text) })));
+            if (!display.cards && format && reply) { reply = reply.replace(/<[^>]*>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&'); format = undefined; }
             if (typeof result.id === 'string' && !abort.signal.aborted) await request(active.relay, '/commands/result', 'POST', active.credential, { id: result.id, ok, ...(reply ? { text: reply } : {}), ...(buttons ? { buttons } : {}), ...(format ? { format } : {}) }, abort.signal).catch(error => { if (!(error instanceof ApiError && error.status === 404)) console.error('A command result could not be delivered to Telegram. It will not appear in the chat.', error instanceof Error ? error.message : error); });
           }
         } catch (error) {

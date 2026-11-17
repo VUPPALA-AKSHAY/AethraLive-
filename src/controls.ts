@@ -1,10 +1,13 @@
 import type { OpenCode } from '@opencode/client';
+import { randomBytes } from 'node:crypto';
 
 export type ControlButton = { text: string; data: string };
 export type ControlResult = { text: string; session?: string; buttons?: ControlButton[][] };
 type Client = Pick<ReturnType<typeof OpenCode.make>, 'session'> & Partial<ReturnType<typeof OpenCode.make>>;
 const PAGE_SIZE = 8;
 const menuButtons: ControlButton[][] = [
+  [{ text: 'Skills', data: '/skills' }, { text: 'MCP servers', data: '/mcps' }],
+  [{ text: 'Display settings', data: '/settings' }, { text: 'Plugins', data: '/plugins' }],
   [{ text: '🗂 Sessions', data: '/sessions' }, { text: '🤖 Agents', data: '/agents' }],
   [{ text: '🧠 Models', data: '/models' }, { text: '⌘ Commands', data: '/commands' }],
   [{ text: '✨ New chat', data: '/confirm new' }, { text: '🧹 Compact', data: '/confirm compact' }],
@@ -17,9 +20,10 @@ const menuButtons: ControlButton[][] = [
 export function openCodeControls(client: Client) {
   const answers = new Map<string, Record<string, string | number | boolean | string[]>>();
   const actions = new Map<string, string>();
+  const actionPrefix = randomBytes(6).toString('hex');
   let sequence = 0;
   const action = (command: string) => {
-    const data = `/pick ${(++sequence).toString(36)}`;
+    const data = `/pick ${actionPrefix}${(++sequence).toString(36)}`;
     actions.set(data, command);
     if (actions.size > 1000) actions.delete(actions.keys().next().value!);
     return data;
@@ -65,6 +69,66 @@ export function openCodeControls(client: Client) {
     }
     const options = { signal };
     const current = () => client.session.get({ sessionID }, options);
+    if (name === 'plugins') {
+      if (!client.plugin) return { text: 'Plugins are unavailable in this OpenCode service.', buttons: [back()] };
+      const plugins = (await client.plugin.list({ location: (await current()).location }, options)).data;
+      const listed = page(plugins, arg);
+      return { text: `<b>Plugins · page ${listed.current}/${listed.count}</b>\n${listed.items.map(p => esc(p.id)).join('\n') || 'No plugins installed.'}\nManage installation and authorization in OpenCode.`, buttons: [nav('plugins', listed.current, listed.count), back()].filter(row => row.length) };
+    }
+    if (name === 'skills' || name === 'skill') {
+      if (!client.skill) return { text: 'Skills are unavailable in this OpenCode service.', buttons: [back()] };
+      const skills = (await client.skill.list({ location: (await current()).location }, options)).data;
+      if (name === 'skill') {
+        if (!skills.some(s => s.id === arg)) return { text: 'Skill unavailable. Refresh /skills.', buttons: [back()] };
+        await client.session.skill({ sessionID, id: arg }, options);
+        return { text: `Skill loaded: ${esc(arg)}`, buttons: [back()] };
+      }
+      const listed = page(skills, arg);
+      return { text: `Skills · page ${listed.current}/${listed.count}\nChoose a skill to load into this session.`, buttons: [
+        ...Array.from({ length: Math.ceil(listed.items.length / 2) }, (_, row) => listed.items.slice(row * 2, row * 2 + 2).map(s => ({ text: String(s.name || s.id).slice(0, 64), data: action(`/skill ${s.id}`) }))),
+        nav('skills', listed.current, listed.count), back(),
+      ].filter(row => row.length) };
+    }
+    if (['mcps', 'mcp_connect', 'mcp_disconnect'].includes(name)) {
+      if (!client.mcp) return { text: 'MCP servers are unavailable in this OpenCode service.', buttons: [back()] };
+      const servers = (await client.mcp.list({ location: (await current()).location }, options)).data;
+      if (name !== 'mcps') {
+        const server = servers.find(s => s.name === arg);
+        if (!server) return { text: 'Server no longer available. Refresh /mcps.', buttons: refresh('/mcps') };
+        await client.mcp[name === 'mcp_connect' ? 'connect' : 'disconnect']({ server: server.name, location: (await current()).location }, options);
+        return { text: 'MCP connection updated. Use Refresh to check its status. Servers needing authorization must be signed in through OpenCode.', buttons: refresh('/mcps') };
+      }
+      const listed = page(servers, arg);
+      return { text: `<b>MCP servers · page ${listed.current}/${listed.count}</b>\n${servers.length ? listed.items.map(s => `<b>${esc(s.title || s.name)}</b>\n${esc(s.status.status.replaceAll('_', ' '))}`).join('\n\n') : 'No MCP servers configured.'}`, buttons: [
+        ...listed.items.map(s => [{ text: `${s.status.status === 'connected' ? 'Disconnect' : 'Connect'} ${s.title || s.name}`.slice(0, 64), data: action(`/${s.status.status === 'connected' ? 'mcp_disconnect' : 'mcp_connect'} ${s.name}`) }]),
+        nav('mcps', listed.current, listed.count), ...refresh('/mcps'),
+      ].filter(row => row.length) };
+    }
+    if (name === 'clear') name = 'new';
+    if (['resume', 'open', 'project', 'projects'].includes(name)) name = 'sessions';
+    if (name === 'summarize') name = 'compact';
+    if (name === 'fork') {
+      const forked = await client.session.fork({ sessionID }, options);
+      return { text: `Fork created: ${esc(forked.title ?? forked.id)}`, session: forked.id, buttons: [back()] };
+    }
+    if (name === 'btw') {
+      if (!arg) return { text: 'Use /btw followed by your question. The answer does not enter the session history.', buttons: [back()] };
+      return { text: esc((await client.session.generate({ sessionID, prompt: arg }, options)).text), buttons: [back()] };
+    }
+    if (name === 'cd') {
+      if (!arg) return { text: `Current directory: ${esc((await current()).location.directory)}\nUse /cd ABSOLUTE_PATH to change it.`, buttons: [back()] };
+      await client.session.move({ sessionID, directory: arg, delivery: 'queue' }, options);
+      return { text: 'Directory change queued for this session.', buttons: [back()] };
+    }
+    if (name === 'undo') {
+      const messages = await client.session.context({ sessionID }, options);
+      const user = messages.filter(m => m.type === 'user').at(-1);
+      if (!user) return { text: 'No user message to undo.', buttons: [back()] };
+      if (arg !== 'confirm') return { text: 'Undo the latest user message and its file changes?', buttons: [[{ text: 'Confirm undo', data: '/undo confirm' }, { text: 'Cancel', data: '/menu' }]] };
+      await client.session.revert.stage({ sessionID, messageID: user.id, files: true }, options);
+      return { text: 'Latest turn reverted. Use /redo to restore it.', buttons: [back()] };
+    }
+    if (name === 'redo') { await client.session.revert.clear({ sessionID }, options); return { text: 'Reverted turn restored.', buttons: [back()] }; }
     if (name === 'menu' || name === 'help') return {
       text: card('🎛', 'AETHRALIVE CONTROL', [
         'Manage this OpenCode session from anywhere.',
@@ -178,7 +242,7 @@ export function openCodeControls(client: Client) {
             ? card('🧠', `MODELS · page ${listed.current}/${listed.count}`, `<b>${list.length} enabled</b>\nChoose the model for this chat.`, 'Tap a model to switch')
             : card('🧠', 'MODELS', 'No enabled models.', 'Open the menu to go back'),
           buttons: [
-            ...listed.items.map(m => [{ text: m.name.slice(0, 64), data: action(`/model ${m.providerID}/${m.id}`) }]), nav('models', listed.current, listed.count), back(),
+            ...Array.from({ length: Math.ceil(listed.items.length / 2) }, (_, row) => listed.items.slice(row * 2, row * 2 + 2).map(m => ({ text: m.name.slice(0, 64), data: action(`/model ${m.providerID}/${m.id}`) }))), nav('models', listed.current, listed.count), back(),
           ].filter(row => row.length),
         };
       }
@@ -266,16 +330,15 @@ export function openCodeControls(client: Client) {
       await client.session.form.reply({ sessionID, formID: id, answer }, options); answers.delete(key);
       return { text: card('✅', 'ANSWERS SUBMITTED', 'The form was sent to OpenCode.', 'The agent can continue'), buttons: [back()] };
     }
-    if (!client.command) return { text: card('⚠️', 'COMMANDS UNAVAILABLE', 'Command discovery is unavailable in this adapter.', 'Use /menu'), buttons: [back()] };
-    const available = (await client.command.list({ location: (await current()).location }, options)).data;
+    const available = client.command ? (await client.command.list({ location: (await current()).location }, options)).data : [];
     if (name === 'commands') {
-      const listed = page(available, arg);
+      const builtin = ['sessions', 'continue', 'new', 'fork', 'agents', 'models', 'skills', 'mcps', 'plugins', 'settings', 'btw', 'cd', 'undo', 'redo', 'compact', 'stop', 'diff', 'history', 'copy', 'status', 'permissions', 'questions'];
+      const entries = [...builtin.map(name => ({ name, command: `/${name}` })), ...available.filter(c => !builtin.includes(c.name)).map(c => ({ name: c.name, command: `/run ${c.name}` }))];
+      const listed = page(entries, arg);
       return {
-        text: available.length
-          ? card('⌘', `PROJECT COMMANDS · page ${listed.current}/${listed.count}`, `<b>${available.length} registered</b>\nTap one to run it in this chat.`, 'Results stream back here')
-          : card('⌘', 'PROJECT COMMANDS', 'No registered project commands.', 'Open the menu to go back'),
+        text: card('', `COMMANDS · page ${listed.current}/${listed.count}`, `<b>${entries.length} available</b>\nSession controls and registered project commands.`, 'Choose a command below'),
         buttons: [
-          ...listed.items.map(c => [{ text: c.name.slice(0, 64), data: action(`/run ${c.name}`) }]), nav('commands', listed.current, listed.count), back(),
+          ...Array.from({ length: Math.ceil(listed.items.length / 2) }, (_, row) => listed.items.slice(row * 2, row * 2 + 2).map(c => ({ text: c.name.slice(0, 64), data: action(c.command) }))), nav('commands', listed.current, listed.count), back(),
         ].filter(row => row.length),
       };
     }

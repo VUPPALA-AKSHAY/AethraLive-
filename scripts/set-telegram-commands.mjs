@@ -10,6 +10,15 @@ const token = env.TELEGRAM_BOT_TOKEN ?? process.env.TELEGRAM_BOT_TOKEN;
 if (!token) { console.error('TELEGRAM_BOT_TOKEN missing from .env'); process.exit(1); }
 
 const commands = [
+  { command: 'plugins', description: 'List plugins installed in OpenCode' },
+  { command: 'fork', description: 'Fork and select the current session' },
+  { command: 'btw', description: 'Ask a side question without changing chat history' },
+  { command: 'cd', description: 'View or change session working directory' },
+  { command: 'undo', description: 'Revert the latest turn with confirmation' },
+  { command: 'redo', description: 'Restore the reverted turn' },
+  { command: 'skills', description: 'Browse and load skills into this session' },
+  { command: 'mcps', description: 'View MCP servers and connection status' },
+  { command: 'settings', description: 'Change button layout and control card style' },
   { command: 'app', description: 'Open the AethraLive dashboard' },
   { command: 'start', description: 'Connect or check your laptop connection' },
   { command: 'pair', description: 'Connect using the AL- code from your laptop' },

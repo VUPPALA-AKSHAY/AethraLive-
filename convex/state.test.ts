@@ -39,7 +39,9 @@ test('typed code pairing, repeated Start, revoke and fresh pairing preserve user
   expect(afterRevoke).toContain('continue exactly where they left off');
   const second = await pair(); expect(await send(1, '/pair ' + second.code)).toContain('paired');
   await poll(second.credential);
-  expect(await send(1, 'continue working')).toContain('queued');
+  const replyCount = replies.length;
+  await send(1, 'continue working');
+  expect(replies.length).toBe(replyCount);
   expect(await (await poll(second.credential)).json()).toMatchObject({ text: 'continue working' });
   expect((await poll(first.credential)).status).toBe(401);
 });

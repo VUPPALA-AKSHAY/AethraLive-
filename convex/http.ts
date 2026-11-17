@@ -1,4 +1,5 @@
 import { httpRouter } from "convex/server";
+import { cleanUi } from "../src/display";
 import { miniAppHtml } from "./miniapp";
 import { activityText } from "../src/telegram-format";
 import { httpAction } from "./_generated/server";
@@ -154,7 +155,9 @@ http.route({ path: "/activity", method: "POST", handler: httpAction(async (ctx, 
       if (a.kind === "status") text = `<b>${html(a.status.event || "Agent")} · ${html(a.status.state)}</b>` + (a.status.detail && a.status.detail !== a.status.state ? `\n${html(a.status.detail)}` : "");
       else text = activityText(a);
       headers["content-type"] = "application/json";
-      body = JSON.stringify({ chat_id: claim.chat, ...(claim.message === undefined ? {} : { message_id: claim.message }), text, parse_mode: "HTML", disable_notification: true, link_preview_options: { is_disabled: true } });
+      const questionButtons = a.kind === 'text' && a.format === 'tool' && /^questions? · (Running|Preparing)$/i.test(a.title ?? '')
+        ? { inline_keyboard: [[{ text: 'Answer questions', callback_data: '/questions' }]] } : { inline_keyboard: [] };
+      body = JSON.stringify({ chat_id: claim.chat, ...(claim.message === undefined ? {} : { message_id: claim.message }), text, parse_mode: "HTML", disable_notification: true, link_preview_options: { is_disabled: true }, reply_markup: questionButtons });
     }
     const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers, body, signal: AbortSignal.timeout(45000) });
     const result: any = await response.json();
@@ -176,6 +179,10 @@ http.route({ path: "/commands/poll", method: "POST", handler: httpAction(async (
   if (body.heartbeatOnly !== undefined && typeof body.heartbeatOnly !== 'boolean') return json(400, { error: 'Invalid heartbeat.' });
   const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, controls: body.controls, heartbeatOnly: body.heartbeatOnly, now: Date.now() });
   if (!result.authorized) return json(401, { error: "Device is unpaired or revoked." });
+  if (body.heartbeatOnly === true && body.typing === true && process.env.TELEGRAM_BOT_TOKEN) {
+    const device = await ctx.runQuery(internal.state.device, { credentialHash: await digest(token) });
+    if (device) await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendChatAction`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: device.chat, action: 'typing' }), signal: AbortSignal.timeout(3000) }).catch(() => {});
+  }
   return json(200, result.text ? { text: result.text, id: result.id } : {});
 }) });
 
@@ -195,6 +202,7 @@ http.route({ path: "/commands/result", method: "POST", handler: httpAction(async
   try { result = await ctx.runMutation(internal.state.finishCommand, { credentialHash: await digest(token), command: body.id, ...(typeof body?.text === "string" && body.text.trim() ? { text: body.text.slice(0, 4600) } : {}) }); }
   catch { return json(400, { error: "Invalid result." }); }
   if (!result) return json(404, { error: "Task not found." });
+  if (body.ok && !result.text) return json(200, { ok: true });
   const bot = process.env.TELEGRAM_BOT_TOKEN;
   if (bot) try {
     // Control replies are HTML cards; the client already escaped every dynamic value.
@@ -273,7 +281,7 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   else if (text) {
     reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(from.id), chat: String(m.chat.id), text, now: Date.now(), ...(callback && Number.isSafeInteger(m.message_id) ? { sourceMessage: m.message_id } : {}) }) ?? undefined;
   }
-  if (callback && reply?.startsWith('Command queued for ')) reply = undefined;
+  if (reply?.startsWith('Command queued for ') || reply?.startsWith('Task queued for ')) reply = undefined;
   if (reply && (text === '/start' || text === '/help')) {
     directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Devices', data: '/devices' }]];
     // The first message a user sees should look like a product, not a log line.
@@ -311,6 +319,10 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     }
   }
   if (reply) {
+    reply = cleanUi(reply) || reply;
+    if (directButtons) directButtons = directButtons.map(row => row.map(button => ({ ...button, text: cleanUi(button.text) })));
+    // A frozen local keeps the narrowing stable inside the send closure.
+    const message = reply;
     const token = process.env.TELEGRAM_BOT_TOKEN;
     if (!token) return json(503, { error: "Bot unavailable." });
     try {
@@ -318,7 +330,7 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
       const send = (asHtml: boolean) => fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
         chat_id: m.chat.id,
         ...(callback ? { message_id: m.message_id } : {}),
-        text: asHtml ? reply : plainText(reply),
+        text: asHtml ? message : plainText(message),
         ...(asHtml ? { parse_mode: 'HTML', link_preview_options: { is_disabled: true } } : {}),
         ...(directButtons ? { reply_markup: replyMarkup(directButtons) } : {}),
       }), signal: AbortSignal.timeout(30000) });
