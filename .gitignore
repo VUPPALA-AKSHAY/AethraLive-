@@ -12,3 +12,7 @@ data/
 *.log
 run-logs/
 session-*.md
+
+# Keep project notes local; only README.md is published
+*.md
+!/README.md
