@@ -221,7 +221,7 @@ export const takeCommand = internalMutation({
     // silently, which is exactly what users see when they type during a switch.
     if (command.created < args.now - 600000) { await ctx.db.delete(command._id); return { authorized: true as const }; }
     await ctx.db.patch(command._id, { delivered: true, session: args.session });
-    return { authorized: true as const, text: command.text, id: command._id };
+    return { authorized: true as const, text: command.text, id: command._id, user: device.user };
   },
 });
 

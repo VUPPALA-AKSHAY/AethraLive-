@@ -14,6 +14,7 @@ const menuButtons: ControlButton[][] = [
   [{ text: '🧾 Diff', data: '/diff' }, { text: '🔐 Permissions', data: '/permissions' }],
   [{ text: '📝 Questions', data: '/questions' }, { text: '📊 Status', data: '/status' }],
   [{ text: '👻 Ghost Mode', data: '/ghost' }, { text: '⏹ Stop', data: '/confirm stop' }],
+  [{ text: 'Open Live', data: '/live' }, { text: '🖥 Screen stream', data: '/screen status' }],
 ];
 
 /** Uses documented OpenCode APIs only; Telegram input is never shell-evaluated. */

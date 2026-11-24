@@ -37,7 +37,7 @@ async function smallJson(req: Request, max = 4096) {
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return JSON.parse(new TextDecoder().decode(bytes));
 }
-type TelegramButton = { text: string; data: string };
+type TelegramButton = { text: string; data?: string; url?: string };
 function inlineKeyboard(value: unknown): TelegramButton[][] | undefined | null {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > 20) return null;
@@ -46,16 +46,23 @@ function inlineKeyboard(value: unknown): TelegramButton[][] | undefined | null {
     if (!Array.isArray(row) || row.length < 1 || row.length > 4) return null;
     const buttons: TelegramButton[] = [];
     for (const button of row) {
-      if (!button || typeof button !== "object" || Object.keys(button).some(key => !["text", "data"].includes(key))) return null;
-      const text = (button as any).text, data = (button as any).data;
-      if (typeof text !== "string" || !text.trim() || text.length > 80 || typeof data !== "string" || new TextEncoder().encode(data).length < 1 || new TextEncoder().encode(data).length > 64) return null;
-      buttons.push({ text, data });
+      if (!button || typeof button !== "object" || Object.keys(button).some(key => !["text", "data", "url"].includes(key))) return null;
+      const text = (button as any).text, data = (button as any).data, url = (button as any).url;
+      if (typeof text !== "string" || !text.trim() || text.length > 80) return null;
+      if (url !== undefined) {
+        // URL buttons open a browser tab; https only, no credentials, sane length.
+        if (data !== undefined || typeof url !== "string" || !/^https:\/\/[\w.-]+(:\d+)?(\/[\w\-./?%&=+~:#]*)?$/i.test(url) || url.length > 512) return null;
+        buttons.push({ text, url });
+      } else {
+        if (typeof data !== "string" || new TextEncoder().encode(data).length < 1 || new TextEncoder().encode(data).length > 64) return null;
+        buttons.push({ text, data });
+      }
     }
     rows.push(buttons);
   }
   return rows;
 }
-const replyMarkup = (buttons: TelegramButton[][] | undefined) => buttons ? { inline_keyboard: buttons.map(row => row.map(button => ({ text: button.text, callback_data: button.data }))) } : undefined;
+const replyMarkup = (buttons: TelegramButton[][] | undefined) => buttons ? { inline_keyboard: buttons.map(row => row.map(button => button.url !== undefined ? { text: button.text, url: button.url } : { text: button.text, callback_data: button.data })) } : undefined;
 
 // Telegram Mini App authorization: initData is signed by the bot token
 // (HMAC-SHA256 per the documented WebAppData scheme) and must be fresh.

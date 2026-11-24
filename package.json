@@ -1,6 +1,6 @@
 {
   "name": "aethralive",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Live coding-agent activity in your private Telegram chat",
   "type": "module",
   "bin": {

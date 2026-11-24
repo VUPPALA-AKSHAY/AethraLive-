@@ -13,6 +13,7 @@ import { LiveQueue } from './lifecycle.js';
 import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
 import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
 import { handleScreen, runScreenStandalone } from './screen.js';
+import { resolveLiveConfig, handleLive, liveStartupLine } from './live.js';
 import type { Action } from './protocol.js';
 import { printBanner } from './banner.js';
 import { cleanUi } from './display.js';
@@ -219,6 +220,7 @@ async function main() {
     await syncEpoch();
     live.receive({ type: 'activity', created: Date.now(), activity: { agent: agent === 'opencode' ? 'OpenCode' : agent === 'codex' ? 'Codex' : 'External agent', session: session!, kind: 'status', id: 'connected', state: 'Connected' } });
     console.log(`Streaming ${session}. Press Ctrl+C to stop. Activity remains queued locally during relay outages.`);
+    try { console.log(liveStartupLine(resolveLiveConfig(directory))); } catch { /* Live share config is optional. */ }
     let fatal: unknown;
     let activeSession = session!, pendingSession: string | undefined;
     let finishSwitch: (() => void) | undefined;
@@ -270,7 +272,7 @@ async function main() {
           const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { agent, session: activeSession, controls: Boolean(adapter.control) }, abort.signal);
           if (typeof result.text === 'string' && result.text.trim()) {
             let ok = false, reply: string | undefined, format: 'html' | undefined;
-            let buttons: Array<Array<{ text: string; data: string }>> | undefined;
+            let buttons: Array<Array<{ text: string; data?: string; url?: string }>> | undefined;
             try {
               const text = result.text.trim();
               if (/^\/(settings|ui)(\s|$)/i.test(text)) {
@@ -290,6 +292,12 @@ async function main() {
                 buttons = [[{ text: '👻 Turn ON', data: '/ghost on' }, { text: '💤 Turn OFF', data: '/ghost off' }], [{ text: '🔄 Refresh', data: '/ghost status' }, { text: '🎛 Menu', data: '/menu' }]];
                 format = 'html';
                 ok = true;
+              } else if (/^\/live(\s|$)/i.test(text)) {
+                const live = handleLive(result.user, resolveLiveConfig(directory));
+                ok = true;
+                reply = live.reply;
+                buttons = live.buttons.length ? live.buttons : undefined;
+                if (!buttons) format = undefined; else format = 'html';
               } else if (/^\/screen(\s|$)/i.test(text)) {
                 const reply0 = await handleScreen(text, { home: directory, relay: active.relay, credential: active.credential, signal: abort.signal });
                 const running0 = /^Live view is running/.test(reply0);

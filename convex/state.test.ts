@@ -344,3 +344,38 @@ describe("agent live view", () => {
     expect((await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("live-view-token", 1, Math.floor(Date.now() / 1000) - 90000) } })).status).toBe(401);
   });
 });
+
+describe("live screen share", () => {
+  test("claimed commands carry the device owner id for admin checks", async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    await t.mutation(internal.state.createPair, { tokenHash: "t", pollHash: "p", credentialHash: "c", name: "laptop", expires: now + 10000 });
+    await t.mutation(internal.state.consumePair, { tokenHash: "t", chat: "1", user: "1697152458", now });
+    await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "s", now, controls: true });
+    await t.mutation(internal.state.telegramCommand, { updateId: 1, user: "1697152458", chat: "1", text: "/live", now });
+    const command: any = await t.mutation(internal.state.takeCommand, { credentialHash: "c", agent: "opencode", session: "s", now: now + 1000 });
+    expect(command).toMatchObject({ authorized: true, text: "/live", user: "1697152458" });
+  });
+
+  test("result replies accept https URL buttons and reject everything else", async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    process.env.TELEGRAM_BOT_TOKEN = "live-btn-token"; process.env.TELEGRAM_WEBHOOK_SECRET = "webhook-secret";
+    const cred = "c".repeat(43);
+    const credHash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(cred))), b => b.toString(16).padStart(2, "0")).join("");
+    await t.mutation(internal.state.createPair, { tokenHash: "t", pollHash: "p", credentialHash: credHash, name: "laptop", expires: now + 10000 });
+    await t.mutation(internal.state.consumePair, { tokenHash: "t", chat: "1", user: "1", now });
+    await t.mutation(internal.state.takeCommand, { credentialHash: credHash, agent: "opencode", session: "s", now, controls: true });
+    await t.mutation(internal.state.telegramCommand, { updateId: 1, user: "1", chat: "1", text: "/live", now });
+    const command: any = await t.mutation(internal.state.takeCommand, { credentialHash: credHash, agent: "opencode", session: "s", now: now + 1000 });
+    const calls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal("fetch", async (url: string, init: any) => { calls.push({ url, body: init.body }); return new Response(JSON.stringify({ ok: true, result: { message_id: 5 } })); });
+    const good = await t.fetch("/commands/result", { method: "POST", headers: { authorization: `Bearer ${cred}` }, body: JSON.stringify({ id: command.id, ok: true, text: "card", buttons: [[{ text: "Watch Live Screen", url: "https://vdo.ninja/?view=abc&autoview" }], [{ text: "Menu", data: "/menu" }]] }) });
+    expect(good.status).toBe(200);
+    const markup = JSON.parse(calls[0].body).reply_markup.inline_keyboard;
+    expect(markup[0][0]).toEqual({ text: "Watch Live Screen", url: "https://vdo.ninja/?view=abc&autoview" });
+    expect(markup[1][0]).toEqual({ text: "Menu", callback_data: "/menu" });
+    for (const bad of ["http://vdo.ninja/x", "javascript:alert(1)", "https://x.com/a " + "y".repeat(600)]) {
+      const rejected = await t.fetch("/commands/result", { method: "POST", headers: { authorization: `Bearer ${cred}` }, body: JSON.stringify({ id: command.id, ok: true, text: "card", buttons: [[{ text: "Bad", url: bad }]] }) });
+      expect(rejected.status).toBe(400);
+    }
+  });
+});
