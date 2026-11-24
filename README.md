@@ -42,6 +42,7 @@ Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiv
 - **Full output attachments** — large tool outputs become `.txt` attachments with the actual content; files over 512 KiB split into byte parts.
 - **Automatic pause** — interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation; the next `Running` event resumes delivery.
 - **Two-way prompting** — send the next task from Telegram to your selected OpenCode session (OpenCode only).
+- **Agent Live View** — the `/app` mini app can stream your laptop's screen to your phone in real time while the agent works, like joining your own screen share. Start it with `/screen on` (or from the app), watch it in the app, stop with `/screen off`; frames are transient and deleted from the relay within a minute.
 - **Native Telegram controls** — the `/` command menu and menu button open paginated inline keyboards for sessions, devices, agents, models, project commands, permissions, forms and Ghost Mode. Button navigation edits one message instead of posting raw command lists.
 - **Multi-device support** — `/devices` and `/use <device-id>` resolve ambiguity across active devices.
 - **Ghost Mode (Windows)** — keep the laptop awake with the lid closed, reversible, with recovery agent.
@@ -132,10 +133,19 @@ npm.cmd start -- agents
 npm.cmd start -- connect
 npm.cmd start -- status
 npm.cmd start -- stop
+npm.cmd start -- screen
 npm.cmd start -- unpair
 ```
 
 `npm.cmd start` loads `.env`. Direct `node dist/cli.js` uses shell environment variables. Use `AETHRALIVE_HOME` or `--home DIR` consistently; the default is `~/.aethralive`. Previous CodeRemote state can be reused by pointing this variable to its previous directory. One foreground watcher runs per home directory. `stop` stops monitoring without stopping your agent or revoking pairing. `unpair` revokes this device; Telegram `/revoke` revokes all devices belonging to that sender.
+
+### Agent Live View
+
+```powershell
+aethralive screen
+```
+
+Streams the primary screen (~5 fps JPEG, ≤960 px) to the relay while it runs; press Ctrl+C to stop. Inside the watcher, `/screen on|off|status` (Telegram or the `/app` mini app) controls the same streamer, and the app's **Agent live view** panel displays the live picture on your phone. The capture helper is a small C# program compiled once with the .NET Framework compiler built into Windows — no extra installs. Frames exist on the relay only while streaming and are deleted within a minute of stopping. A screen stream from another terminal is prevented by a lock file in the AethraLive home directory.
 
 ### Ghost Mode CLI
 

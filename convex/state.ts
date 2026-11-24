@@ -238,6 +238,35 @@ export const finishCommand = internalMutation({
   },
 });
 
+// Live-view screen frames. One row per device holds only the newest frame;
+// viewer authorization happens in the HTTP layer (Telegram initData HMAC).
+export const putFrame = internalMutation({
+  args: { device: v.id("devices"), seq: v.number(), frame: v.bytes(), width: v.number(), height: v.number(), ts: v.number() },
+  handler: async (ctx, args) => {
+    const row = await ctx.db.query("screens").withIndex("by_device", q => q.eq("device", args.device)).unique();
+    if (row) await ctx.db.patch(row._id, { seq: args.seq, frame: args.frame, width: args.width, height: args.height, ts: args.ts });
+    else await ctx.db.insert("screens", args);
+  },
+});
+
+export const screenFrame = internalQuery({
+  args: { device: v.id("devices") },
+  handler: async (ctx, args) => await ctx.db.query("screens").withIndex("by_device", q => q.eq("device", args.device)).unique(),
+});
+
+// The Telegram user of a verified initData maps to at most one viewer target:
+// the explicit selection when it still belongs to them, else their only device.
+export const viewerDevice = internalQuery({
+  args: { user: v.string() },
+  handler: async (ctx, args) => {
+    const owned = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => !d.revoked);
+    if (!owned.length) return null;
+    const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
+    const selected = selection && owned.some(d => d._id === selection.device) ? owned.find(d => d._id === selection.device) : undefined;
+    return selected ?? (owned.length === 1 ? owned[0] : null);
+  },
+});
+
 export const cleanup = internalMutation({
   args: {},
   handler: async ctx => {
@@ -245,6 +274,9 @@ export const cleanup = internalMutation({
     const pairs = await ctx.db.query("pairings").withIndex("by_expiry", q => q.lt("expires", now)).take(1000);
     const tasks = await ctx.db.query("commands").withIndex("by_created", q => q.lt("created", now - 600000)).take(1000);
     const updates = await ctx.db.query("updates").withIndex("by_creation_time", q => q.lt("_creationTime", now - 7 * 86400000)).take(1000);
-    for (const row of [...pairs, ...tasks, ...updates]) await ctx.db.delete(row._id);
+    // Screen frames are transient: a stream that stopped more than a minute ago
+    // must leave nothing behind, so a stopped session never lingers on the relay.
+    const screens = await ctx.db.query("screens").withIndex("by_ts", q => q.lt("ts", now - 60000)).take(1000);
+    for (const row of [...pairs, ...tasks, ...updates, ...screens]) await ctx.db.delete(row._id);
   },
 });

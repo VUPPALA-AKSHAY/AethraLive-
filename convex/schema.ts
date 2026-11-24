@@ -15,4 +15,6 @@ export default defineSchema({
   updates: defineTable({ updateId: v.number(), completed: v.boolean() }).index("by_update", ["updateId"]),
   selections: defineTable({ user: v.string(), device: v.id("devices") }).index("by_user", ["user"]),
   commands: defineTable({ device: v.id("devices"), session: v.string(), text: v.string(), created: v.number(), delivered: v.boolean(), sourceMessage: v.optional(v.number()) }).index("by_device", ["device", "delivered", "created"]).index("by_created", ["created"]),
+  screens: defineTable({ device: v.id("devices"), seq: v.number(), frame: v.bytes(), width: v.number(), height: v.number(), ts: v.number() })
+    .index("by_device", ["device"]).index("by_ts", ["ts"]),
 });

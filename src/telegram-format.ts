@@ -1,4 +1,4 @@
-/** Pure formatting shared by the hosted and local relays. */
+ /** Pure formatting shared by the hosted and local relays. */
 export const htmlEscape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 export function formattedText(text: string): string {
   // Preserve incomplete fences during streaming and never interpret source HTML.

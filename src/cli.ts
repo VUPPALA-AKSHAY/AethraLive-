@@ -12,6 +12,7 @@ import { agentAdapter, AGENTS } from './agents.js';
 import { LiveQueue } from './lifecycle.js';
 import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
 import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
+import { handleScreen, runScreenStandalone } from './screen.js';
 import type { Action } from './protocol.js';
 import { printBanner } from './banner.js';
 import { cleanUi } from './display.js';
@@ -39,11 +40,11 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     relay: { type: 'string' }, session: { type: 'string' }, 'select-session': { type: 'boolean' }, 'opencode-url': { type: 'string' }, agent: { type: 'string' }, events: { type: 'string' }, name: { type: 'string' }, home: { type: 'string' }, help: { type: 'boolean' },
   } });
-  if (values.help) { console.log('aethralive [connect|status|stop|unpair|agents|ghost] [--agent opencode|codex|jsonl] [--events FILE] [--relay URL] [--session ID] [--select-session] [--home DIR]\nRun without a command to pair by QR/code, then resume the last session automatically. Use connect to pair without an agent. Node.js 24+ required.'); return; }
+  if (values.help) { console.log('aethralive [connect|status|stop|unpair|agents|ghost|screen] [--agent opencode|codex|jsonl] [--events FILE] [--relay URL] [--session ID] [--select-session] [--home DIR]\nRun without a command to pair by QR/code, then resume the last session automatically. Use connect to pair without an agent. Node.js 24+ required.'); return; }
   const command = positionals[0] ?? 'watch';
   if (command === 'watch' || command === 'connect') printBanner();
   if (command === 'agents') { console.log(AGENTS.join('\n')); return; }
-  if (!['watch', 'connect', 'status', 'stop', 'unpair', 'ghost'].includes(command)) throw new Error(`Unknown command: ${command}`);
+  if (!['watch', 'connect', 'status', 'stop', 'unpair', 'ghost', 'screen'].includes(command)) throw new Error(`Unknown command: ${command}`);
   const directory = resolve(values.home ?? process.env.AETHRALIVE_HOME ?? join(homedir(), '.aethralive'));
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const configPath = join(directory, 'config.json'), lockPath = join(directory, 'watcher.json');
@@ -78,6 +79,20 @@ async function main() {
     else {
       const context = { home: directory, pid: running && lock ? lock.pid : process.pid, instance: lock?.instance ?? 'manual' };
       console.log(action === 'on' ? await ghostOn(directory, context) : await ghostOff(directory));
+    }
+    return;
+  }
+  if (command === 'screen') {
+    if (!config) throw new Error('Pair with Telegram first: run aethralive or aethralive connect.');
+    const signal = new AbortController();
+    process.once('SIGINT', () => signal.abort());
+    process.once('SIGTERM', () => signal.abort());
+    try {
+      const status = await runScreenStandalone(directory, config.relay, config.credential, signal.signal);
+      console.log(`Live view ended after ${status.frames} frames.`);
+    } catch (error) {
+      if (!(error instanceof Error && /Stopped|aborted/i.test(error.message))) throw error;
+      console.log('Live view stopped.');
     }
     return;
   }
@@ -273,6 +288,14 @@ async function main() {
                 const status = (await handleGhost(ghostArg ? text : '/ghost status', { home: directory, pid: lock?.pid ?? process.pid, instance: lock?.instance ?? instance })).slice(0, 3800);
                 reply = `<b>👻  GHOST MODE</b>\n<blockquote>${status.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</blockquote>\n<i>Lid closed keeps working · /ghost off restores power settings</i>`;
                 buttons = [[{ text: '👻 Turn ON', data: '/ghost on' }, { text: '💤 Turn OFF', data: '/ghost off' }], [{ text: '🔄 Refresh', data: '/ghost status' }, { text: '🎛 Menu', data: '/menu' }]];
+                format = 'html';
+                ok = true;
+              } else if (/^\/screen(\s|$)/i.test(text)) {
+                const reply0 = await handleScreen(text, { home: directory, relay: active.relay, credential: active.credential, signal: abort.signal });
+                const running0 = /^Live view is running/.test(reply0);
+                reply = `<b>LIVE VIEW</b>\n<blockquote>${reply0.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</blockquote>\n<i>The mini app (/app) shows the live screen while it runs</i>`;
+                buttons = [[{ text: 'Start stream', data: '/screen on' }, { text: 'Stop stream', data: '/screen off' }], [{ text: 'Refresh', data: '/screen status' }, { text: 'Menu', data: '/menu' }]];
+                if (running0) buttons = [[{ text: 'Stop stream', data: '/screen off' }, { text: 'Refresh', data: '/screen status' }]];
                 format = 'html';
                 ok = true;
               } else if (text.startsWith('/') && adapter.control) {

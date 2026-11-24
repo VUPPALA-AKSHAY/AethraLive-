@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { convexTest } from "convex-test";
+import { createHmac } from "node:crypto";
 import schema from "./schema";
 import { internal } from "./_generated/api";
 
@@ -288,5 +289,58 @@ describe("relay pairing state", () => {
     expect(await first.json()).toMatchObject({ retryAfter: 3 });
     expect((await request()).status).toBe(200);
     expect(calls).toBe(2);
+  });
+});
+
+describe("agent live view", () => {
+  // Produces initData exactly the way a Telegram client signs it.
+  const makeInitData = (token: string, userId: number, authDate = Math.floor(Date.now() / 1000)) => {
+    const params = new URLSearchParams({ auth_date: String(authDate), query_id: "AAA", user: JSON.stringify({ id: userId, first_name: "T" }) });
+    const check = [...params.entries()].sort().map(([k, v]) => `${k}=${v}`).join("\n");
+    const secret = createHmac("sha256", "WebAppData").update(token).digest();
+    const hash = createHmac("sha256", secret).update(check).digest("hex");
+    return `${params}&hash=${hash}`;
+  };
+  const fakeJpeg = (size = 900) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(size, 7), Buffer.from([0xff, 0xd9])]);
+  const sha256 = async (value: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))), b => b.toString(16).padStart(2, "0")).join("");
+
+  test("frames are pushed by the paired device, viewed only via valid initData, and expire", async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    process.env.TELEGRAM_BOT_TOKEN = "live-view-token"; process.env.TELEGRAM_WEBHOOK_SECRET = "webhook-secret";
+    const cred = "c".repeat(43), credHash = await sha256(cred);
+    await t.mutation(internal.state.createPair, { tokenHash: "t", pollHash: "p", credentialHash: credHash, name: "Laptop", expires: now + 10000 });
+    await t.mutation(internal.state.consumePair, { tokenHash: "t", chat: "1", user: "1", now });
+    const device: any = await t.query(internal.state.device, { credentialHash: credHash });
+    expect(device.name).toBe("Laptop");
+    const frameHeaders = { authorization: `Bearer ${cred}`, "x-seq": "0", "x-width": "960", "x-height": "540", "content-type": "application/octet-stream" };
+    // Push validation: wrong credential, bad geometry, bad JPEG magic.
+    expect((await t.fetch("/screen/frame", { method: "POST", headers: { ...frameHeaders, authorization: "Bearer wrong" }, body: fakeJpeg() })).status).toBe(401);
+    expect((await t.fetch("/screen/frame", { method: "POST", headers: { ...frameHeaders, "x-width": "10" }, body: fakeJpeg() })).status).toBe(400);
+    expect((await t.fetch("/screen/frame", { method: "POST", headers: frameHeaders, body: Buffer.alloc(600, 0) })).status).toBe(400);
+    expect((await t.fetch("/screen/frame", { method: "POST", headers: frameHeaders, body: fakeJpeg() })).status).toBe(200);
+    // View authorization: missing or wrongly signed initData is rejected.
+    expect((await t.fetch("/screen/live")).status).toBe(401);
+    expect((await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("wrong-token", 1) } })).status).toBe(401);
+    const live = await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("live-view-token", 1) } });
+    expect(live.status).toBe(200);
+    expect(live.headers.get("x-seq")).toBe("0");
+    expect(live.headers.get("content-type")).toBe("image/jpeg");
+    expect((await live.arrayBuffer()).byteLength).toBeGreaterThan(500);
+    // Another user has no device: explicit 409, never a frame leak.
+    expect((await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("live-view-token", 2) } })).status).toBe(409);
+    // An unchanged sequence number yields 204 instead of resending the frame.
+    expect((await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("live-view-token", 1), "x-seq": "0" } })).status).toBe(204);
+    // Status card for the same viewer.
+    const state: any = await (await t.fetch("/app/state", { headers: { "x-init-data": makeInitData("live-view-token", 1) } })).json();
+    expect(state).toMatchObject({ paired: true, name: "Laptop", live: true, width: 960, height: 540 });
+    // A frame older than five seconds is stale for the viewer…
+    const stale = fakeJpeg();
+    await t.mutation(internal.state.putFrame, { device: device._id, seq: 1, frame: stale.buffer.slice(stale.byteOffset, stale.byteOffset + stale.byteLength), width: 960, height: 540, ts: now - 60000 });
+    expect((await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("live-view-token", 1) } })).status).toBe(204);
+    // …and cleanup removes it entirely, so nothing lingers on the relay.
+    await t.mutation(internal.state.cleanup, {});
+    expect(await t.query(internal.state.screenFrame, { device: device._id })).toBeNull();
+    // Expired initData signatures cannot authorize viewing either.
+    expect((await t.fetch("/screen/live", { headers: { "x-init-data": makeInitData("live-view-token", 1, Math.floor(Date.now() / 1000) - 90000) } })).status).toBe(401);
   });
 });

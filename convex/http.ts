@@ -57,6 +57,75 @@ function inlineKeyboard(value: unknown): TelegramButton[][] | undefined | null {
 }
 const replyMarkup = (buttons: TelegramButton[][] | undefined) => buttons ? { inline_keyboard: buttons.map(row => row.map(button => ({ text: button.text, callback_data: button.data }))) } : undefined;
 
+// Telegram Mini App authorization: initData is signed by the bot token
+// (HMAC-SHA256 per the documented WebAppData scheme) and must be fresh.
+async function verifyInitData(raw: string | null): Promise<string | null> {
+  if (!raw || raw.length > 8192) return null;
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return null;
+  const params = new URLSearchParams(raw);
+  const hash = params.get("hash");
+  if (!hash) return null;
+  params.delete("hash");
+  const encoder = new TextEncoder();
+  const checkString = [...params.entries()].filter(([key]) => key !== "signature").sort().map(([key, value]) => `${key}=${value}`).join("\n");
+  const hmac = async (key: Uint8Array<ArrayBuffer>, message: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> => new Uint8Array(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), message));
+  const secret = await hmac(encoder.encode("WebAppData"), encoder.encode(token));
+  const computed = await hmac(secret, encoder.encode(checkString));
+  const hex = Array.from(computed, byte => byte.toString(16).padStart(2, "0")).join("");
+  if (hex !== hash.toLowerCase()) return null;
+  const authDate = Number(params.get("auth_date"));
+  if (!Number.isSafeInteger(authDate) || Date.now() / 1000 - authDate > 86400) return null;
+  try { const user = JSON.parse(params.get("user") ?? ""); return typeof user?.id === "number" ? String(user.id) : null; } catch { return null; }
+}
+
+// The latest laptop screen frame, only for the paired Telegram user, only while
+// the stream is fresh. 204 means "nothing newer" or "no live stream".
+http.route({ path: "/screen/live", method: "GET", handler: httpAction(async (ctx, req) => {
+  const user = await verifyInitData(req.headers.get("x-init-data"));
+  if (!user) return json(401, { error: "Open the live view from the AethraLive app inside Telegram." });
+  const device = await ctx.runQuery(internal.state.viewerDevice, { user });
+  if (!device) return json(409, { error: "Select a laptop with /devices in the chat first." });
+  const row = await ctx.runQuery(internal.state.screenFrame, { device: device._id });
+  const now = Date.now();
+  if (!row || row.ts < now - 5000) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  const seq = Number(req.headers.get("x-seq") ?? -1);
+  if (!Number.isFinite(seq) || row.seq <= seq) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  return new Response(row.frame, { status: 200, headers: { "content-type": "image/jpeg", "cache-control": "no-store", "x-seq": String(row.seq), "x-width": String(row.width), "x-height": String(row.height), "x-age": String(Math.max(0, now - row.ts)) } });
+}) });
+
+// Laptop push endpoint. Binary JPEG body, device credential in the bearer header.
+http.route({ path: "/screen/frame", method: "POST", handler: httpAction(async (ctx, req) => {
+  const token = bearer(req);
+  const device = token ? await ctx.runQuery(internal.state.device, { credentialHash: await digest(token) }) : null;
+  if (!device) return json(401, { error: "Device is unpaired or revoked." });
+  const buffer = await req.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 500 || bytes.length > 512 * 1024) return json(400, { error: "Invalid frame." });
+  // A real JPEG starts with FF D8 FF and ends with FF D9.
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return json(400, { error: "Invalid frame." });
+  const seq = Number(req.headers.get("x-seq"));
+  const width = Number(req.headers.get("x-width")), height = Number(req.headers.get("x-height"));
+  if (!Number.isSafeInteger(seq) || seq < 0 || !Number.isSafeInteger(width) || width < 100 || width > 8000 || !Number.isSafeInteger(height) || height < 100 || height > 8000) return json(400, { error: "Invalid frame headers." });
+  const existing = await ctx.runQuery(internal.state.screenFrame, { device: device._id });
+  if (existing && existing.seq >= seq) return json(200, { ok: true });
+  await ctx.runMutation(internal.state.putFrame, { device: device._id, seq, frame: buffer, width, height, ts: Date.now() });
+  return json(200, { ok: true });
+}) });
+
+// Small status card for the app header: which laptop is paired and whether its
+// live view is currently streaming.
+http.route({ path: "/app/state", method: "GET", handler: httpAction(async (ctx, req) => {
+  const user = await verifyInitData(req.headers.get("x-init-data"));
+  if (!user) return json(401, { error: "Open the dashboard from the AethraLive app inside Telegram." });
+  const device = await ctx.runQuery(internal.state.viewerDevice, { user });
+  if (!device) return json(200, { paired: false });
+  const row = await ctx.runQuery(internal.state.screenFrame, { device: device._id });
+  const fresh = !!row && row.ts >= Date.now() - 5000;
+  const age = device.lastSeen === undefined ? undefined : Math.max(0, Date.now() - device.lastSeen);
+  return json(200, { paired: true, name: device.name, agent: device.agent, session: device.session, age, live: fresh, ...(fresh ? { width: row!.width, height: row!.height } : {}) });
+}) });
+
 http.route({ path: "/health", method: "GET", handler: httpAction(async () => json(200, { ok: true })) });
 
 http.route({ path: "/pairings", method: "POST", handler: httpAction(async (ctx, req) => {
