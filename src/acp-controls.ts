@@ -36,6 +36,17 @@ export class AcpControls {
     const tagged = this.commands.filter(c => c.name.startsWith('$') || c._meta?.kind === 'skill');
     return tagged.length ? tagged : this.commands;
   }
+  details() {
+    const model = this.model;
+    const selected = this.commands.find(c => c.name === this.selected);
+    return {
+      model: model && (this.models.find(o => o.value === model.currentValue)?.name || model.currentValue),
+      selectedSkill: selected && invocation(selected.name),
+      commands: this.commands.length,
+      skills: this.skills === this.commands ? 0 : this.skills.length,
+      pending: this.requests.size,
+    };
+  }
   features(): ControlId[] {
     const ids: ControlId[] = ['sessions', 'new', 'status', 'stop', 'permissions', 'commands'];
     if (this.commands.length) ids.push('skills');

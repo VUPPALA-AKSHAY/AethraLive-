@@ -36,14 +36,50 @@ test('MCP links cancel atomically and only live MCP devices can extend their lea
   expect(await t.mutation(internal.state.consumePairUpdate, {
     tokenHash: 'm', chat: '1', user: '1', now, updateId: 1,
   })).toBe('paired');
+  const command = (updateId: number, elapsed: number, text: string) => t.mutation(internal.state.telegramCommand, {
+    updateId, now: now + elapsed, text, user: '1', chat: '1',
+  });
+  expect(await command(2, 1, '/start')).toContain('Connecting to your coding agent');
+  expect(await command(3, 2, 'do something')).toContain('Wait for the ready message');
+  expect(await t.run(ctx => ctx.db.query('commands').collect())).toHaveLength(0);
   const poll = (elapsed: number) => t.mutation(internal.state.takeCommand, {
     credentialHash: 'secret', agent: 'codex', session: 'S', heartbeatOnly: true, now: now + elapsed,
   });
   expect((await poll(100000)).authorized).toBe(true);
+  expect(await command(4, 100001, '/start')).toContain('Connected.');
+  expect(await command(5, 130000, '/start')).toContain('Reconnecting');
   expect((await poll(180000)).authorized).toBe(true);
   expect((await poll(310000)).authorized).toBe(false);
   await t.mutation(internal.state.cancelMcp, { pollHash: 'p' });
   expect(await t.query(internal.state.device, { credentialHash: 'secret' })).toBeNull();
+});
+
+test('live Telegram panel is opt-in, scoped to one device and edited when its agent changes', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  process.env.TELEGRAM_BOT_TOKEN = 'test-token';
+  const sent: any[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: any) => {
+    sent.push({ method: url.split('/').at(-1), ...JSON.parse(init.body) });
+    return Response.json({ ok: true, result: { message_id: 100 } });
+  });
+  const cred = 'p'.repeat(43);
+  const credentialHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cred))).toString('hex');
+  await t.mutation(internal.state.createPair, { tokenHash: 't', pollHash: 'p', credentialHash, name: 'Laptop', expires: now + 10000 });
+  await t.mutation(internal.state.consumePair, { tokenHash: 't', chat: '1', user: '1', now });
+  const post = (path: string, body: unknown) => t.fetch(path, { method: 'POST', headers: { authorization: 'Bearer ' + cred }, body: JSON.stringify(body) });
+  const presence = { agent: 'codex', session: 's', controls: true, features: ['permissions', 'pause'] };
+  expect(await (await post('/commands/poll', presence)).json()).toEqual({});
+  expect(await (await post('/commands/poll', { ...presence, panel: true })).json()).toEqual({ panel: true });
+  const panel = { token: 'a'.repeat(24), columns: 2, cards: true, actions: ['permissions'] };
+  const message = { id: 'p1', key: 'agent-panel-v1', kind: 'text', text: 'Codex · Review permission\n<model>', epoch: 1, panel };
+  expect((await post('/activity', message)).status).toBe(200);
+  expect(sent.at(-1).text).toBe('<b>Codex · Review permission</b>\n&lt;model&gt;');
+  expect(sent.at(-1).reply_markup.inline_keyboard[0][0].callback_data).toBe('/panel ' + panel.token + ' permissions');
+  expect((await post('/activity', { ...message, id: 'p2', panel: { ...panel, actions: ['approve'] } })).status).toBe(400);
+  await post('/commands/poll', { ...presence, agent: 'claude', panel: true });
+  expect((await post('/activity', { ...message, id: 'p3', text: 'Claude Code · Ready', panel: { ...panel, actions: ['pause'] } })).status).toBe(200);
+  expect(sent.at(-1)).toMatchObject({ chat_id: '1', message_id: 100, method: 'editMessageText' });
+  expect(sent.filter(s => s.method === 'sendMessage')).toHaveLength(1);
 });
 
 test('private menus and delivery follow the selected runtime and reject stale work', async () => {
@@ -350,6 +386,36 @@ describe("relay pairing state", () => {
     expect(await t.mutation(internal.state.consumePairUpdate, { updateId: 3, tokenHash: "new", chat: "1", user: "1", now })).toBe("paired");
     expect(await t.mutation(internal.state.revokeUserUpdate, { updateId: 2, user: "1" })).toBe(false);
     expect(await t.query(internal.state.device, { credentialHash: "c2" })).not.toBeNull();
+  });
+
+  test("hosted table delivery converts a streaming edit, falls back in place and deduplicates retries", async () => {
+    const t = convexTest(schema, modules), now = Date.now();
+    const raw = "b".repeat(43);
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw))), b => b.toString(16).padStart(2, "0")).join("");
+    await t.mutation(internal.state.createPair, { tokenHash: "t", pollHash: "p", credentialHash: hash, name: "device", expires: now + 10000 });
+    await t.mutation(internal.state.consumePair, { tokenHash: "t", chat: "1", user: "1", now });
+    process.env.TELEGRAM_BOT_TOKEN = "test-token";
+    const sent: any[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      sent.push({ method: url.split('/').at(-1), ...JSON.parse(String(init.body)) });
+      return Response.json(sent.length === 2 ? { ok: false, error_code: 400 } : { ok: true, result: { message_id: 77 } });
+    });
+    const send = (key: string, id: string, text: string) => t.fetch('/activity', {
+      method: 'POST', headers: { authorization: 'Bearer ' + raw },
+      body: JSON.stringify({ kind: 'text', key, id, text, epoch: 1 }),
+    });
+    const table = 'Name | Value\n---|---\nA | <script>';
+    expect((await send('a', '1', 'Name | Val')).status).toBe(200);
+    expect((await send('a', '2', table)).status).toBe(200);
+    expect((await send('a', '2', table)).status).toBe(200);
+    expect((await send('b', '3', table)).status).toBe(200);
+    expect(sent.map(s => s.method)).toEqual(['sendMessage', 'editMessageText', 'editMessageText', 'sendRichMessage']);
+    expect(sent[1].rich_message.html).toContain('<table');
+    expect(sent[1].message_id).toBe(77);
+    expect(sent[2].message_id).toBe(77);
+    expect(sent[2].text).toContain('<b>Value</b>  &lt;script&gt;');
+    expect(sent[3].rich_message.html).toContain('&lt;script&gt;');
+    expect(sent[3].text).toBeUndefined();
   });
 
   test("Telegram 429 does not acknowledge activity and a retry can succeed", async () => {

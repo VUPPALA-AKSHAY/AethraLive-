@@ -79,6 +79,48 @@ test('local launchers are fixed and file observers never accept prompts', async 
 });
 
 for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
+  test(name + ' keeps laptop ownership when a copy is possible, unsupported or denied', async () => {
+    for (const mode of ['copy', 'missing', 'denied', 'same-id']) {
+      const calls: string[] = [];
+      const peer = acp.agent()
+        .onRequest('initialize', () => ({ protocolVersion: 1, agentCapabilities: {
+          loadSession: true, sessionCapabilities: { list: {}, resume: {}, ...(mode === 'missing' ? {} : { fork: {} }) },
+        } }))
+        .onRequest('session/list', () => ({ sessions: [{ sessionId: 'desktop', cwd }, { sessionId: 'other', cwd: cwd + '/outside' }] }))
+        .onRequest('session/load', () => { calls.push('load'); return {}; })
+        .onRequest('session/resume', () => { calls.push('resume'); return {}; })
+        .onRequest('session/fork', ({ params }) => {
+          calls.push('fork:' + params.sessionId);
+          if (mode === 'denied') throw new Error('Cannot copy active chat');
+          return { sessionId: mode === 'same-id' ? params.sessionId : 'copy' };
+        })
+        .onRequest('session/new', () => { calls.push('new'); return { sessionId: 'new' }; })
+        .onRequest('session/prompt', ({ params }) => { calls.push('prompt:' + params.sessionId); return { stopReason: 'end_turn' as const }; });
+      const a = new AcpAdapter(name, app => app.connect(peer), cwd);
+      try {
+        await a.initialize();
+        await a.sessions();
+        await assert.rejects(a.selectForTelegram('other', true), /unavailable/);
+        if (mode !== 'copy') {
+          await assert.rejects(a.selectForTelegram('desktop', false), /Cannot copy/);
+          assert.equal(a.session, '');
+          assert.ok(!calls.includes('new'));
+        }
+        const expected = mode === 'copy' ? 'copy' : 'new';
+        assert.equal(await a.selectForTelegram('desktop', true), expected);
+        assert.equal(a.telegramMode, expected);
+        const count = calls.length;
+        assert.equal(await a.selectForTelegram(expected, false), expected);
+        assert.equal(calls.length, count);
+        await assert.rejects(a.prompt('desktop', 'hello'), /unavailable/);
+        await a.prompt(expected, 'hello');
+        await waitFor(() => !a.busy());
+        assert.equal(calls.at(-1), 'prompt:' + expected);
+        assert.ok(!calls.includes('load') && !calls.includes('resume'));
+      } finally { a.close(); }
+    }
+  });
+
   test(name + ' uses the common protocol for session, skill, model, command and stream selection', async t => {
     const f = fixture(name);
     t.after(f.close);
@@ -87,14 +129,18 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
     assert.deepEqual((await a.sessions()).map(s => s.id), ['a', 'b']);
     await a.select('a');
     const buttons = (await f.cmd('/menu')).buttons!.flat().map(b => b.data);
+    assert.equal(a.details().model, 'one');
+    assert.equal(a.details().skills, 9);
     assert.ok(buttons.includes('/models') && buttons.includes('/skills') && !buttons.includes('/agents'));
     const skills = await f.cmd('/skills');
     assert.match(skills.text, /1\/2/);
     assert.ok(skills.buttons!.flat().every(b => Buffer.byteLength(b.data) <= 64));
     const choice = skills.buttons![0][0].data;
     assert.match((await f.cmd(choice)).text, /&lt;review&gt;/);
+    assert.equal(a.details().selectedSkill, '$review');
     assert.equal(f.prompts.length, 0);
     await a.prompt('a', 'this code');
+    assert.equal(a.details().selectedSkill, undefined);
     await waitFor(() => !a.busy());
     await f.cmd('/run check files');
     await waitFor(() => !a.busy());
@@ -116,6 +162,7 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
     await waitFor(() => !a.busy());
     assert.equal(f.prompts.at(-1), '/newSkill do work');
     await a.select('b');
+    assert.equal(a.details().model, undefined);
     assert.ok(!a.features().includes('skills'));
     assert.match((await f.cmd(choice)).text, /expired/);
     assert.equal((await f.cmd('/new')).session, 'new');
@@ -130,6 +177,7 @@ test('ACP approvals are explicit, one-time and cancelled by stop', async t => {
   for (const task of ['approval', 'wait']) {
     await a.prompt('a', task);
     await waitFor(() => f.events.filter(e => e.state === 'Waiting for permission').length === (task === 'wait' ? 2 : 1));
+    assert.equal(a.details().pending, 1);
     await assert.rejects(a.prompt('a', 'other'), /active/);
     await assert.rejects(a.select('b'), /finish/);
     const pending = await f.cmd('/permissions');

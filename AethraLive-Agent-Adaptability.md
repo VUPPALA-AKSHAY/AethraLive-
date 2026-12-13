@@ -6,6 +6,72 @@ AethraLive now uses one Telegram, pairing, relay, activity, and session flow acr
 
 This document describes the implementation in the current source tree. The OpenCode integration remains available. Codex, Claude Code, Antigravity, and a configurable ACP agent use the shared Agent Client Protocol connection. Codex log and generic JSONL observation remain available as view-only modes.
 
+## Recent changes after 0.4.0
+
+These changes are in the local source and documentation. The published 0.4.0 package and the earlier production deployment predate this work.
+
+### Connecting from the coding chat
+
+Share the AethraLive guide or configuration in the coding chat and ask to connect in your own words. For example, “connect this MCP” gives the agent enough context when the AethraLive tools are available. The server instructions in `src/mcp.ts` tell the agent to call `aethralive_setup` on a direct user request. Registering the server or reading a guide grants no Telegram access. Some hosts need a reload before they expose newly installed tools.
+
+1. **Check the project.** Setup starts the local adapter and checks available project chats before issuing a link, unless a fresh chat was requested. The watcher reuses the prepared adapter when possible.
+2. **Approve in Telegram.** Open the private, single-use link and tap **Start** within ten minutes. The first person to use the link gets access. The relay rejects group chats, bot senders and typed pairing codes for MCP. Repeating setup shows connection status without displaying the secret link again.
+3. **Wait for readiness.** The watcher subscribes to agent activity, checks the authenticated command channel and sends **Ready for your task**. The local and hosted relays tell the user to wait while the selected MCP device is starting. They skip early tasks so a different online laptop cannot pick them up. Resend any skipped task after the ready message.
+4. **Check the result.** The coding agent can call `aethralive_status` to verify `connected: true`, the runtime, session ID, pause state and session mode. If the chat disappears during setup, AethraLive tries to notify the user and revokes the temporary device.
+
+### Keeping the laptop chat usable
+
+The old MCP flow tried to resume an existing ACP chat and handled a lock only when the agent returned an error. Codex could accept the resume request and transfer control away from the laptop. That left the laptop chat read-only even though setup appeared to succeed.
+
+`src/cli.ts` now routes MCP chat selection through `selectForTelegram()` in `src/acp.ts`. For an external chat, the adapter requests `session/fork` directly and checks that it received a separate ID. It sends Telegram prompts to that ID. A chat already created by the current ACP connection can be reused. The same selection rule applies at startup, during runtime changes, when choosing a chat and after a pause.
+
+| `sessionMode` | What happens | What the user sees |
+| --- | --- | --- |
+| `shared` | OpenCode uses its existing local service. | Both clients work in the selected OpenCode chat. |
+| `copy` | Codex, Claude Code, Antigravity or another ACP agent copies a project chat. | Telegram starts with the copied context. Later messages stay in their respective chats. |
+| `new` | The user requests a fresh ACP chat, or automatic setup cannot obtain a copy. | Telegram starts a blank chat in the project and tells the user that earlier messages are absent. |
+
+Both ACP chats can edit the same project files. Avoid giving them conflicting edits at the same time. To bring newer laptop context into Telegram, select the laptop chat again in `/sessions`. If an explicit selection cannot be copied, the watcher reports the failure. It does not silently open a blank chat. An older watcher that already took over a Codex chat must release it first. Disconnect that MCP connection, press **R** in Codex to retry, then reconnect with the updated server.
+
+### Recovery, project boundaries and pairing
+
+- **Reconnect safely.** If the ACP process stops, the watcher can retry twice after delays of one and two seconds. It checks the device credential, uses the last Telegram chat as the copy source and preserves a manual pause. It stops if it cannot recover that context. It never automatically resubmits the interrupted prompt.
+- **Keep chat selection in the project.** OpenCode MCP discovery, the Telegram session menu and direct chat-ID selection check the project directory. Chats outside that directory or without a known directory are excluded. This limits chat selection. The coding agent's own permissions still govern file and command access.
+- **Keep devices separate.** Closing the MCP transport cancels a pending link or revokes that temporary device. A normal CLI pairing remains available. After 20 seconds without a successful poll, status reports reconnecting. If the host disappears, an active MCP device expires within two minutes of its last renewal.
+
+### Telegram tables and tool output
+
+All adapters produce the same activity records. `src/protocol.ts` splits long replies near line boundaries and carries table headings or an open code fence into the next message when possible. Both `src/relay.ts` and `convex/http.ts` use `src/telegram-format.ts`, so agents share one display implementation.
+
+- **Tables.** Recognized Markdown tables use Telegram rich messages. As a streamed reply develops into a table, the relay edits the original message. If Telegram explicitly rejects rich formatting with a 400 or 404 response, the relay can render each row with its column labels or use a fixed-width block. A timeout or rate limit does not trigger a second send in another format.
+- **Code and text.** Headings, bullets, bold text, inline code and fenced code blocks receive Telegram formatting. Console grids keep a fixed-width font. The formatter removes terminal control sequences and escapes source HTML before adding its own markup.
+- **Tools.** A tool's input and result update the same card. Long completed results collapse under the title. Output above the inline limit still uses text attachments. This keeps the conversation readable while preserving access to the full result.
+
+### Adaptive live panel
+
+A single Telegram card carries the entire view of the current agent. `src/telegram-ui.ts` derives a stable `AgentView` from the activity stream, picks the right actions for the current phase and emits an allowlisted `Panel` token that Telegram can callback. The hosted and local relays refuse any panel field that does not match this token or carries a non-allowlisted shortcut.
+
+The panel adapts to whatever the agent advertises and whatever is happening.
+
+| Situation | Phase | Priority actions |
+| --- | --- | --- |
+| Reviewing a permission | `Review permission` | review permissions, stop, status, pause |
+| Asking the user a question | `Question` | view questions, stop, status, pause |
+| Mid-turn tool work | `Working` | stop, diff or status, pause, status |
+| Waiting for the agent to come back | `Reconnecting` | status, sessions, pause |
+| Failed or stopped turn | `Failed` / `Stopped` | status, sessions, diff, copy, skills, models |
+| Ready for the next task | `Ready` | skills, models, sessions, pause, commands, agents, runtimes, status |
+| Updates paused on this device | `Paused` | continue, sessions |
+| Read-only file feed (Codex without `--events`) | `Read only` | pause, sessions |
+
+The card text shows the agent label and a derived state — single tool name when one runs, a tool count otherwise — plus the model and any selected skill. When the watcher is paused the panel hides the model line and adds a `Updates muted` hint. A `/menu` page lists every reachable control; the panel only carries the four most relevant buttons and an `All controls` shortcut.
+
+The same card is edited in place when the agent or session changes. A callback that targets a stale card (because the watcher negotiated a new nonce during the request) is rejected with `These controls changed. Open /menu for the current agent.` Tests assert this for OpenCode → ACP → OpenCode round-trips, for an unexpected button that would otherwise grant access, and for pause and resume from the card itself, all without ever duplicating the card.
+
+### Documentation and verification
+
+The companion `AethraLiveDOCS` site now explains setup, project chat copies, the older Codex lock message, pairing security and Telegram formatting. The production build generated 17 static pages. The exported guidance and 27 section links were checked locally. See [Verification and current limits](#verification-and-current-limits) for test coverage and remaining live checks.
+
 ## The pieces
 
 | File | Responsibility |
@@ -23,6 +89,7 @@ This document describes the implementation in the current source tree. The OpenC
 | `convex/state.ts`, `convex/http.ts`, `convex/schema.ts` | Store device presence and queued commands, enforce ownership, and serve the shared Telegram bot. |
 | `convex/miniapp.ts` | Displays controls for the selected online device. |
 | `src/local-commands.ts`, `src/relay.ts` | Give the local SQLite relay the same inbound task and control path. |
+| `src/telegram-format.ts` | Builds escaped Telegram text, native tables, collapsible tool details and fallback layouts for both relays. |
 
 ## Setting up Telegram through MCP
 
@@ -32,7 +99,7 @@ MCP is the interface a coding assistant uses to start AethraLive. The watcher st
 
 1. Register AethraLive once in the coding host. From a source build use the local command `node` with the absolute path to `dist/cli.js`, followed by `mcp`, `--cwd` and the absolute path to the project. With an installed build that includes this feature use `aethralive mcp --cwd PROJECT`. The host owns stdin and stdout and keeps the process running.
 2. Ask the assistant to set up AethraLive in Telegram for the current project. The assistant calls `aethralive_setup` and presents a private Telegram link. The intended user opens it and taps **Start**. The bot checks that the Telegram sender owns the private chat. A user ID supplied by the assistant cannot replace that step.
-3. Send a task in Telegram, or open `/menu` and choose a chat. Ask the coding assistant for AethraLive status to check the runtime, session ID and pause state. If multiple devices are paired, check `/devices` before sending a prompt.
+3. Wait for **Ready for your task** before sending a message in Telegram. Open `/menu` to choose a chat or ask the coding assistant to check the runtime, session ID, session mode and pause state. If multiple devices are paired, check `/devices` before sending a prompt.
 4. To end this connection, ask the assistant to call `aethralive_disconnect` or disconnect the MCP server in the host. Closing a chat tab only works if the host also closes its MCP transport. Some hosts share one server process across tabs. Telegram's `/revoke` affects **all** devices for that Telegram user.
 
 ### What runs on the laptop
@@ -47,7 +114,7 @@ The server registers three tools with the MCP SDK. Only setup starts pairing. Me
 
 The pairing link is sensitive. Whoever opens it first can control the agent. The assistant and its host can see it in the setup result. Never paste it into a public issue, shared transcript or another bot. The device credential and polling secret stay in process memory. A fresh temporary folder inside the AethraLive home keeps watcher state and the local activity journal separate from normal CLI files. Normal shutdown removes this folder. A forced process kill can leave the folder on disk.
 
-After pairing, the server calls the same watcher entry point used by the CLI. In MCP mode the watcher skips the QR flow, terminal picker and banner. Only protocol messages go to stdout. Startup prefers a recent main chat in the launch project. Use `--session ID` to select a known session explicitly. With automatic selection, an exclusive lock on a desktop ACP thread can require a fresh chat. In that case AethraLive tells the user and sets `newChatDueToLock` in status. An explicitly selected locked session fails instead of opening another chat. An ACP connection streams turns it starts. A desktop application's foreground tab and live transcript are not universally exposed through MCP or ACP.
+After pairing, the server calls the same watcher entry point used by the CLI. In MCP mode the watcher skips the QR flow, terminal picker and banner. Only protocol messages go to stdout. Startup prefers a recent main chat in the launch project. Use `--session ID` to choose a specific chat. For ACP this selects the source to copy. The status field `sessionMode` identifies how the chat was opened. An ACP connection streams turns it starts. A desktop application's foreground tab and live transcript are not universally exposed through MCP or ACP.
 
 ### How disconnect works
 
@@ -60,7 +127,7 @@ The relay must support temporary pairings. Deploy the updated Convex schema, fun
 
 ## Pausing on the laptop and continuing from Telegram
 
-Suppose the bot is following chat A. Send `/pause`, wait for confirmation, then start working in chat B in the same project. Send `/continue` when leaving the laptop. If B has the freshest reported main-chat activity since the pause, AethraLive selects B and confirms the choice in Telegram. Messages written while muted are skipped. The next prompt goes to B. To override the choice, open `/sessions` and tap the desired chat.
+Suppose the bot is following chat A. Send `/pause`, wait for confirmation, then work in chat B in the same project. Send `/continue` when leaving the laptop. If B has the freshest reported main-chat activity since the pause, OpenCode continues in B. For an external ACP chat, MCP creates a Telegram copy of B. The next prompt goes to that copy. Skipped updates stay muted. To override the choice, open `/sessions` and tap the desired chat.
 
 1. The watcher handles `/pause` before dispatching agent commands. `LiveQueue.setPaused(true)` records the time, aborts the current delivery generation, advances the stream epoch and clears the journal's pending checkpoint. Already delivered Telegram messages remain visible. An in-flight send that has already reached Telegram may still arrive.
 2. The watcher continues polling for controls. It stops sending typing indicators and drops incoming stream events before journaling them. A new Running event cannot clear this manual pause. Plain-text tasks receive a reminder to resume. Explicit controls still work. Pausing does not stop a running task, change the laptop's power settings or end screen sharing.
@@ -105,7 +172,7 @@ The relay records processed Telegram update IDs to avoid repeating a task on web
 
 `/runtimes` lists the available runtime choices. Selecting another runtime presents a confirmation and, for ACP agents, a new-chat option. The watcher starts the target adapter, selects a saved chat for this project when available, updates its active agent and session, and closes the old adapter. The local configuration stores a session ID for each agent. `/sessions` changes the chat within the selected agent. `/new` creates a new ACP chat. `--select-session` and `--new` are available at startup.
 
-An ACP agent may lock a chat already open in another client. AethraLive reports that condition. The user can close that chat in the other client, choose a different chat, or start a new one.
+The standalone ACP CLI can resume a chat directly, which may transfer ownership from another client. Use MCP for parallel conversations, or pass `--new` to the standalone CLI for a fresh chat.
 
 ## Skills, commands, models, and approvals
 
@@ -138,17 +205,17 @@ npm.cmd start -- --agent antigravity
 
 Run one watcher per AethraLive home. Stop it before launching a different watcher from the terminal. Once running, use `/runtimes` in Telegram to switch agents. Use `npm.cmd start -- --agent codex --new` to create a fresh Codex chat when an existing one is locked. Use `npm.cmd start -- --agent codex --observe` for the log viewer.
 
-The source watcher and relay need compatible versions. An older deployed Convex relay accepts only OpenCode. This implementation is released as `aethralive@0.4.0` with the matching Convex production deployment.
+The source watcher and relay need compatible versions. The published `aethralive@0.4.0` and its matching Convex deployment are the baseline. The changes documented under [Recent changes after 0.4.0](#recent-changes-after-040) still require a package release and deployment of the updated relay and documentation.
 
 ## Verification and current limits
 
-The MCP and pause changes passed 60 Node tests and 22 Convex tests. Run `npm test`, `npm run test:convex` and `node node_modules/typescript/bin/tsc -p convex` to repeat the checks. A package dry run also verified that the compiled CLI, MCP server, relay client and README are included.
+The latest local run passed **72 Node tests and 24 Convex tests**, 96 in total. Run `npm test`, `npm run test:convex` and `node node_modules/typescript/bin/tsc -p convex` to repeat the checks. The formatting tests include a 180-row streamed table, escaped cell contents, code blocks, rich-message edits, explicit rejection fallback and rate-limit handling. The new `src/test/telegram-ui.test.ts` covers the panel signature, allowlisted callbacks, byte limits, escape handling and the detail toggle.
 
 The integration test in `src/test/mcp.test.ts` launches the built CLI over stdio using an MCP SDK client. A local SQLite relay handles the real pairing and delivery routes, with simulated Telegram and OpenCode services. The test cancels an unused link, pairs a second link, pauses chat A, creates chat B, resumes, checks that only new text from B arrives, then closes the client. It verifies that the temporary device is revoked and a separate CLI credential still works. Other tests cover ambiguous timestamps, child chats, unrelated directories and Codex observation. Convex tests exercise link cancellation, lease renewal and refusal to renew after expiry.
 
 Earlier adapter checks covered the common ACP adapter with simulated Codex, Claude Code, and Antigravity peers, permission handling, runtime switching through a local relay, queue isolation, and the existing OpenCode behavior. A live Codex ACP connection discovered five sessions for this project, including a session that advertised 76 commands and 65 skills. Claude Code completed an ACP handshake and session listing. Antigravity was tested with a simulated ACP peer because `agy` was unavailable on this machine.
 
-The live Codex check did not submit a task. One chat was locked by another Codex client, which is why the watcher supports selecting or creating another chat. A real Telegram message and a deployed Convex update were outside this verification. The source code and test results establish the local behavior described here.
+The earlier Codex discovery check did not submit a task. A later isolated test used two real Codex processes with a local simulated model. Both accepted concurrent prompts and completed their turns in separate chats. Parallel ownership checks for Claude Code and Antigravity used simulated ACP peers. Telegram delivery tests used simulated Bot API responses. Rendering on a real phone and verification against the updated production relay remain outstanding.
 
 ## Extending the integration
 

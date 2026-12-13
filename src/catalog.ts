@@ -40,12 +40,13 @@ export function commandMenu(ids: readonly ControlId[], dashboard = true) {
   ];
 }
 
-export type Presence = { agent: string; session: string; features?: ControlId[]; controls?: boolean; heartbeatOnly?: boolean; epoch?: number; typing?: boolean };
+export type Presence = { agent: string; session: string; features?: ControlId[]; controls?: boolean; heartbeatOnly?: boolean; epoch?: number; typing?: boolean; panel?: boolean };
 export function validPresence(body: any): body is Presence {
   const singleFeed = body?.agent === 'jsonl' && Array.isArray(body.features) && body.features.length === 1 &&
     ['pause', 'continue'].includes(body.features[0]);
   return (remoteAgents.includes(body?.agent) || singleFeed) && typeof body.session === 'string' && !!body.session.trim() && body.session.length <= 200 &&
     (body.controls === undefined || typeof body.controls === 'boolean') &&
+    (body.panel === undefined || typeof body.panel === 'boolean') &&
     (body.heartbeatOnly === undefined || typeof body.heartbeatOnly === 'boolean') &&
     (body.epoch === undefined || Number.isSafeInteger(body.epoch)) &&
     (body.features === undefined || (body.controls === true && Array.isArray(body.features) &&

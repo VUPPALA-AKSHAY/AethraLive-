@@ -1,6 +1,6 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
-import { MCP_LEASE_MS, pairingHelp } from "../src/pairing";
+import { MCP_LEASE_MS, mcpStarting, mcpReconnecting, pairingHelp } from "../src/pairing";
 
 const active = (device: { revoked: boolean; leaseUntil?: number }, now = Date.now()) =>
   !device.revoked && (device.leaseUntil === undefined || device.leaseUntil > now);
@@ -94,7 +94,7 @@ export const consumePairUpdate = internalMutation({
     const pair = args.code
       ? await ctx.db.query("pairings").withIndex("by_code", q => q.eq("codeHash", args.tokenHash)).unique()
       : await ctx.db.query("pairings").withIndex("by_token", q => q.eq("tokenHash", args.tokenHash)).unique();
-    if (!pair || pair.expires < args.now) return "invalid" as const;
+    if (!pair || pair.expires < args.now || (pair.mcp && args.code)) return "invalid" as const;
     if (pair.device) {
       const device = await ctx.db.get(pair.device);
       return device && active(device) && device.user === args.user && device.chat === args.chat ? "already" as const : "invalid" as const;
@@ -188,20 +188,25 @@ export const telegramCommand = internalMutation({
     await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
     const paired = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => active(d, args.now) && d.chat === args.chat);
     const devices = paired.filter(d => (d.lastSeen ?? 0) >= args.now - 20000 && d.session);
+    const selected = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
+    const target = paired.find(d => d._id === selected?.device) ?? (paired.length === 1 ? paired[0] : undefined);
+    // The selected MCP device can be starting even when another device is online.
+    if (target?.leaseUntil !== undefined && !devices.some(d => d._id === target._id) &&
+        !args.text.startsWith('/use ') && (args.text !== '/devices' || !devices.length)) {
+      return target.lastSeen === undefined ? mcpStarting : mcpReconnecting;
+    }
     const offline = paired.length ? 'Your Telegram is paired, but the laptop watcher is offline or still connecting. Run npx aethralive on that laptop. No new QR is needed. Wait for "Streaming" in the terminal, then send your task.' : 'No active connection. ' + pairingHelp;
     if (args.text === '/start' || args.text === '/help') return devices.length ? 'Connected. Send a task to continue your session, or use /menu for controls and /sessions to change chats. Use /pause to mute updates and /continue to resume. Use /devices if you have multiple laptops.' : offline;
     if (args.text === "/devices") return devices.length ? "Active devices:\n" + devices.map(d => `${d.name} · ${d.agent}\n/use ${d._id}`).join("\n") : offline;
     if (args.text.startsWith("/use ")) {
       const target = devices.find(d => d._id === args.text.slice(5).trim());
       if (!target) return "Device not available. Send /devices to see your active devices.";
-      const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
-      if (selection) await ctx.db.patch(selection._id, { device: target._id });
+      if (selected) await ctx.db.patch(selected._id, { device: target._id });
       else await ctx.db.insert("selections", { user: args.user, device: target._id });
       return `Selected ${target.name} (${target.agent}). Your next message goes to its active session.`;
     }
     if (args.text.startsWith("/")) {
-      const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
-      const device = selection && paired.some(d => d._id === selection.device) ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
+      const device = selected && paired.some(d => d._id === selected.device) ? devices.find(d => d._id === selected.device) : devices.length === 1 ? devices[0] : undefined;
       if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a command." : offline;
       if (device.controls !== true) return `${device.name} is running an older aethralive without remote commands. On the laptop run: npm install -g aethralive@latest, then start it again.`;
       const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
@@ -210,8 +215,7 @@ export const telegramCommand = internalMutation({
       return `Command queued for ${device.name}.`;
     }
     if (!args.text.trim() || args.text.length > 4000) return "Task must contain 1–4000 characters.";
-    const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
-    const device = selection && paired.some(d => d._id === selection.device) ? devices.find(d => d._id === selection.device) : devices.length === 1 ? devices[0] : undefined;
+    const device = selected && paired.some(d => d._id === selected.device) ? devices.find(d => d._id === selected.device) : devices.length === 1 ? devices[0] : undefined;
     if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a task." : offline;
     const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
     if (pending.length >= 10) return "The device task queue is full. Try again later.";

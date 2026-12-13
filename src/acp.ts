@@ -78,6 +78,7 @@ export class AcpAdapter implements AgentAdapter {
   private readonly chats = new Map<string, Session>();
   private readonly snapshots = new Map<string, Snapshot>();
   private readonly loaded = new Set<string>();
+  private readonly created = new Map<string, 'copy' | 'new'>();
   private caps: acp.AgentCapabilities = {};
   private running?: string;
   private block = '';
@@ -97,10 +98,12 @@ export class AcpAdapter implements AgentAdapter {
   get disconnected() { return this.connection.signal; }
   private get agent() { return this.connection.agent; }
   get session() { return this.active; }
+  get telegramMode() { return this.created.get(this.active); }
   get snapshot() { return this.state(this.active); }
   get canFork() { return !!this.caps.sessionCapabilities?.fork; }
   busy() { return !!this.running; }
   features() { return this.ui.features(); }
+  details() { return this.ui.details(); }
   control(id: string, input: string, signal: AbortSignal) {
     if (id !== this.active || signal.aborted) throw new Error('Session changed. Open /menu again.');
     return this.ui.control(input);
@@ -120,7 +123,7 @@ export class AcpAdapter implements AgentAdapter {
   }
   async sessions() {
     const caps = this.caps.sessionCapabilities;
-    if (caps?.list && (this.caps.loadSession || caps.resume)) {
+    if (caps?.list && (this.caps.loadSession || caps.resume || caps.fork)) {
       const seen = new Set<string>();
       let cursor: string | undefined;
       do {
@@ -137,16 +140,39 @@ export class AcpAdapter implements AgentAdapter {
     return [...this.chats.values()].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
   }
   async create(fork = false) {
+    return this.createFrom(fork ? this.active : undefined);
+  }
+  private async createFrom(source?: string) {
     if (this.running) throw new Error('Wait for this run to finish or use /stop.');
+    if (source !== undefined && (!this.canFork || !this.chats.has(source))) throw new Error('Cannot copy this chat.');
     const args = { cwd: this.cwd, mcpServers: [] };
-    const info = fork
-      ? await this.agent.request<acp.ForkSessionResponse, acp.ForkSessionRequest>('session/fork', { ...args, sessionId: this.active }, deadline())
+    const info = source !== undefined
+      ? await this.agent.request<acp.ForkSessionResponse, acp.ForkSessionRequest>('session/fork', { ...args, sessionId: source }, deadline())
       : await this.agent.request<acp.NewSessionResponse, acp.NewSessionRequest>('session/new', args, deadline());
     const id = info.sessionId;
-    if (!id || id.length > 200) throw new Error('Agent returned an invalid session.');
-    this.chats.set(id, { id, name: fork ? 'Fork' : 'New chat', directory: this.cwd, updated: Date.now() });
+    if (!id || id.length > 200 || this.chats.has(id)) throw new Error('Agent did not return a separate session.');
+    this.created.set(id, source !== undefined ? 'copy' : 'new');
+    this.chats.set(id, { id, name: source !== undefined ? 'Fork' : 'New chat', directory: this.cwd, updated: Date.now() });
     this.loaded.add(id);
     if (info.configOptions) this.state(id).options = info.configOptions;
+    return id;
+  }
+  /** Loading a desktop session can transfer its ownership even when the
+   * request succeeds. Only activate chats created by this ACP connection. */
+  async selectForTelegram(id: string, allowNew: boolean) {
+    if (this.running) throw new Error('Wait for this run to finish or use /stop.');
+    if (!this.chats.has(id)) throw new Error('Session unavailable. Refresh /sessions.');
+    if (!this.created.has(id)) {
+      try { id = await this.createFrom(id); }
+      catch {
+        if (!allowNew || this.disconnected.aborted) {
+          throw new Error('Cannot copy this chat safely. The desktop chat was left alone. Choose another chat in /sessions or use /new.');
+        }
+        id = await this.create();
+      }
+    }
+    // createFrom records the new id as loaded. No load/resume of the source.
+    await this.select(id);
     return id;
   }
   async select(id: string) {
@@ -173,8 +199,9 @@ export class AcpAdapter implements AgentAdapter {
     const result = await this.agent.request('session/set_config_option', { sessionId: this.active, configId, value }, deadline());
     this.snapshot.options = result.configOptions;
   }
-  async *watch(id: string, signal: AbortSignal) {
+  async *watch(id: string, signal: AbortSignal, onReady?: () => void) {
     const events = on(this.events, 'event', { signal });
+    onReady?.();
     try {
       for await (const [event] of events) if (event.activity.session === id) yield event as RawEvent;
     } catch (error) { if (!signal.aborted) throw error; }
@@ -203,7 +230,9 @@ export class AcpAdapter implements AgentAdapter {
       const text = u.content?.map(c => c.type === 'content' && c.content.type === 'text' ? c.content.text :
         c.type === 'diff' ? [c.path, c.newText].join('\n') : '').filter(Boolean).join('\n');
       const state = u.status === 'completed' ? 'Completed' : u.status === 'failed' ? 'Failed' : 'Running';
-      this.emit({ kind: 'tool', id: this.running + ':' + u.toolCallId, title: (u.name || u.kind || 'Tool').slice(0, 100), input: u.title || undefined, state, text });
+      // ACP updates often omit the name. Preserve the original card title.
+      const name = u.name || u.kind;
+      this.emit({ kind: 'tool', id: this.running + ':' + u.toolCallId, title: name?.slice(0, 100), input: u.title || undefined, state, text });
     } else if (u.sessionUpdate === 'notice') {
       this.emit({ kind: 'notice', id: randomUUID(), title: u.title, text: u.description ?? undefined });
     }

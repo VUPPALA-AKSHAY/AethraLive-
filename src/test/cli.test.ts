@@ -61,8 +61,20 @@ test('paired Telegram user switches OpenCode to a local ACP agent and runs a dis
   const config = () => JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
   try {
     await until(() => sent.some(s => s.method === 'setMyCommands'), 'watcher online');
+    const panels = () => sent.filter(s => s.reply_markup?.inline_keyboard.flat().some((b: any) => b.callback_data?.startsWith('/panel ')));
+    await until(() => panels().some(s => s.text.includes('OpenCode · Ready')), 'initial OpenCode panel');
+    const original = panels()[0];
+    const panelId = sent.indexOf(original) + 1;
+    const oldPause = original.reply_markup.inline_keyboard.flat().find((b: any) => b.callback_data.endsWith(' pause'));
+    assert.ok(oldPause);
     await send(1, '/runtime acp confirm');
     await until(() => sent.some(s => s.text?.includes('Connected to Custom ACP')), 'agent changed');
+    await until(() => panels().some(s => s.text.includes('Custom ACP') && s.text.includes('1 skill')), 'discovered ACP controls');
+    assert.equal(panels().at(-1).message_id, panelId);
+    assert.ok(!JSON.stringify(panels().at(-1)).includes(' models'));
+    await relay.update({ update_id: 20, callback_query: { id: 'old', from: message.from, message: { ...message, message_id: panelId }, data: oldPause.callback_data } });
+    await until(() => sent.some(s => s.text?.includes('These controls changed')), 'stale control rejected');
+    assert.equal(sent.find(s => s.text?.includes('These controls changed')).method, 'sendMessage');
     assert.deepEqual(config().sessions, { opencode: 'first', acp: 'second' });
     await send(2, '/skills');
     const pick = () => sent.find(s => s.reply_markup?.inline_keyboard[0][0].text === '$inspect');
@@ -71,10 +83,27 @@ test('paired Telegram user switches OpenCode to a local ACP agent and runs a dis
     await until(() => sent.some(s => s.method === 'editMessageText' && s.message_id === 42), 'tap acknowledged');
     await send(4, 'Review files'); await send(4, 'Review files');
     await until(() => sent.some(s => s.text?.includes('Echo $inspect Review files')), 'ACP stream');
+    await until(() => panels().some(s => s.text.includes('Custom ACP · Completed')), 'ACP turn ended');
     await send(5, '/runtime opencode confirm');
     await until(() => config().agent === 'opencode', 'switched back');
+    await until(() => panels().at(-1)?.text.includes('OpenCode · Ready'), 'restored OpenCode controls');
+    assert.equal(panels().filter(s => s.method === 'sendMessage').length, 1);
+    assert.ok(panels().slice(1).every(s => s.message_id === panelId));
     assert.equal(config().session, 'first');
     assert.equal(sent.filter(s => s.text?.includes('Echo $inspect Review files')).length, 1);
+    // Pause and resume from the card itself, without typing a command.
+    const action = (id: string) => panels().at(-1)!.reply_markup.inline_keyboard.flat()
+      .find((b: any) => b.callback_data?.endsWith(' ' + id));
+    await until(() => !!action('pause'), 'pause action on the live card');
+    await relay.update({ update_id: 30, callback_query: { id: 'pause', from: message.from, message: { ...message, message_id: panelId }, data: action('pause').callback_data } });
+    await until(() => sent.some(s => s.text?.includes('Updates paused')), 'pause from the card');
+    await until(() => panels().at(-1)!.text.includes('Paused'), 'paused card');
+    assert.ok(!action('stop'), 'a paused card offers no direct stop');
+    await until(() => !!action('continue'), 'continue action on the paused card');
+    await relay.update({ update_id: 31, callback_query: { id: 'resume', from: message.from, message: { ...message, message_id: panelId }, data: action('continue').callback_data } });
+    await until(() => sent.some(s => s.text?.includes('Updates resumed')), 'resume from the card');
+    await until(() => panels().at(-1)!.text.includes('Ready') && !!action('pause'), 'restored ready card');
+    assert.equal(panels().at(-1)!.message_id, panelId);
     const exited = once(child, 'exit'); await run(['stop', '--home', home]); await exited;
   } finally {
     if (child.exitCode === null) { child.kill(); await once(child, 'exit').catch(() => {}); }

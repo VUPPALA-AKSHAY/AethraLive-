@@ -1,9 +1,9 @@
 import { activityFor, type Activity } from './activity.js';
-import { activityText } from './telegram-format.js';
+import { activityText, continuationPrefix } from './telegram-format.js';
 import type { WidgetStatus } from './widget.js';
 export type RawEvent = { type: string; data?: Record<string, unknown>; activity?: Activity; [key: string]: unknown };
 export type Action =
-  | { kind: 'text'; id: string; key: string; text: string; format?: 'plain' | 'thought' | 'tool'; title?: string; epoch?: number }
+  | { kind: 'text'; id: string; key: string; text: string; format?: 'plain' | 'thought' | 'tool'; title?: string; epoch?: number; panel?: import('./telegram-ui.js').Panel }
   | { kind: 'document'; id: string; filename: string; base64: string; epoch?: number }
   | { kind: 'status'; id: string; status: WidgetStatus; epoch?: number };
 type Block = { key: string; text: string; part: number; name?: string; input?: string; ended?: boolean };
@@ -37,18 +37,25 @@ export function render(event: RawEvent, sequence: number, previous: StreamState)
     if (a.phase === 'start') { blocks[id] = block; return { actions, state }; }
     if (block.ended) return { actions, state };
     if (a.phase === 'end' && block.text) { block.ended = true; blocks[id] = block; return { actions, state }; }
-    let rest = a.text ?? '';
-    while (rest) {
-      if (block.text.length >= MAX_TEXT) { block.part++; block.key = `event-${sequence}-part-${block.part}`; block.text = ''; }
-      const [piece, tail] = cut(rest, MAX_TEXT - block.text.length);
-      if (!piece) { block.part++; block.key = `event-${sequence}-part-${block.part}`; block.text = ''; continue; }
-      block.text += piece; rest = tail;
-      text(block.text, block.key, a.kind === 'thought' ? 'thought' : 'plain');
+    const format = a.kind === 'thought' ? 'thought' : 'plain';
+    if (a.text) block.text += a.text;
+    while (block.text.length > MAX_TEXT) {
+      // Reflow the current edit at a line boundary. Continuations keep their
+      // column names and code language even when a delta splits a row.
+      const newline = block.text.lastIndexOf('\n', MAX_TEXT - 1);
+      const size = newline >= MAX_TEXT / 2 ? newline + 1 : MAX_TEXT;
+      const [piece, tail] = cut(block.text, size);
+      text(piece, block.key, format);
+      block.part++;
+      block.key = `event-${sequence}-part-${block.part}`;
+      const prefix = continuationPrefix(piece, tail);
+      block.text = (prefix.length < MAX_TEXT / 3 ? prefix : '') + tail;
     }
+    if (a.text) text(block.text, block.key, format);
     block.ended = a.phase === 'end'; blocks[id] = block;
   } else if (a.kind === 'tool') {
     block.name = a.title || block.name || 'Tool'; block.input = a.input ?? block.input;
-    const title = `${block.name} · ${a.state ?? 'Running'}`;
+    const title = cut(block.name, 160)[0] + ' · ' + cut(a.state ?? 'Running', 35)[0];
     const content = [block.input, a.text].filter(Boolean).join('\n\n');
     if (content.length > MAX_TEXT) { text(block.input?.slice(0, 250) || 'Full output attached.', block.key, 'tool', title); documents(content); }
     else text(content || a.state || 'Preparing', block.key, 'tool', title);

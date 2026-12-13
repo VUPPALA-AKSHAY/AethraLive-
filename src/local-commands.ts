@@ -1,6 +1,7 @@
 import { commandMenu, inlineKeyboard, replyMarkup, validPresence, type ControlId } from './catalog.js';
 import { HttpError, secret, type Device, type Store } from './store.js';
 import type { TelegramApi } from './telegram.js';
+import { mcpStarting, mcpReconnecting } from './pairing.js';
 
 type Online = Device & { agent: string; controls: boolean; features: ControlId[]; seen: number };
 type Job = { id: string; device: string; agent: string; created: number; text?: string; message?: number };
@@ -12,6 +13,12 @@ export class LocalCommands {
   private jobs = new Map<string, Job>();
   private menus = new Map<string, string>();
   constructor(private store: Store, private telegram: TelegramApi) {}
+  mcpStatus(user: string) {
+    const id = this.store.selectedMcp(user);
+    if (!id) return;
+    const device = this.devices(user).find(d => d.id === id);
+    return device ? 'Connected. Send a task or open /menu.' : this.store.epoch(id) === undefined ? mcpStarting : mcpReconnecting;
+  }
   private devices(user: string) {
     const now = Date.now();
     for (const [id, d] of this.online) if (now - d.seen > 20000) this.online.delete(id);
@@ -50,7 +57,7 @@ export class LocalCommands {
       return;
     }
     const d = this.selected(user, devices);
-    if (!d) { await send(devices.length ? 'Choose a laptop with /devices.' : 'Start the watcher on your paired laptop.'); return; }
+    if (!d) { await send(this.mcpStatus(user) ?? (devices.length ? 'Choose a laptop with /devices.' : 'Start the watcher on your paired laptop.')); return; }
     if (text.startsWith('/') && !d.controls) { await send('This watcher does not support commands.'); return; }
     if ([...this.jobs.values()].filter(job => job.device === d.id && job.text).length >= 10) { await send('Queue full. Try again later.'); return; }
     // Record the update before returning so Telegram retries cannot run a task twice.

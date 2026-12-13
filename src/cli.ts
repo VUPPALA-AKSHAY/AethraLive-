@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { hostname, homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
@@ -10,7 +10,8 @@ import QRCode from 'qrcode';
 import { Journal, readJson, saveJson } from './local.js';
 import { agentAdapter, AGENTS, RUNTIMES } from './agents.js';
 import type { AgentAdapter } from './adapter.js';
-import { runtimeCatalog, controlButtons, type ControlId } from './catalog.js';
+import { runtimeCatalog, type ControlId } from './catalog.js';
+import { AgentView, menuPage, panelCommand, panelKey } from './telegram-ui.js';
 import { LiveQueue, projectPath, resumeChat } from './lifecycle.js';
 import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
 import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
@@ -41,6 +42,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       relay: secureRelay(values.relay ?? process.env.AETHRALIVE_RELAY ?? defaultRelay),
       name: values.name ?? hostname(), home: resolve(values.home ?? process.env.AETHRALIVE_HOME ?? join(homedir(), '.aethralive')),
       agent: values.agent, session: values.session, fresh: values.new,
+      prepare: (agent, signal) => agentAdapter(agent, { url: values['opencode-url'], signal, project: process.cwd() }),
       watch: (input, directory) => main(['watch', '--home', directory, '--agent', input.agent,
         ...(input.session ? ['--session', input.session] : []), ...(input.fresh ? ['--new'] : []),
         ...(values['opencode-url'] ? ['--opencode-url', values['opencode-url']] : [])], input),
@@ -199,10 +201,11 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     let agent = values.agent ?? config.agent ?? 'opencode';
     const observe = values.observe || (!values.agent && agent === 'codex' && config.observe !== false);
     abort.signal.throwIfAborted();
-    let adapter = await agentAdapter(agent, { url: values['opencode-url'], events: values.events, session: values.session, observe, signal: abort.signal });
+    const project = mcp ? process.cwd() : undefined;
+    let adapter = mcp?.prepared ?? await agentAdapter(agent, { url: values['opencode-url'], events: values.events, session: values.session, observe, signal: abort.signal, project });
     current = adapter;
     abort.signal.throwIfAborted();
-    const listed = values.new ? [] : await adapter.sessions();
+    const listed = values.new ? [] : await adapter.sessions(abort.signal);
     const sessions = mcp && !values.session ? listed.filter(s => !s.parent && s.directory && projectPath(s.directory) === projectPath(process.cwd())) : listed;
     abort.signal.throwIfAborted();
     let session = values.session;
@@ -239,28 +242,37 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     const displayPath = join(directory, 'display.json');
     const display = readJson(displayPath, { columns: 2, cards: true });
     let agentWorking = false;
-    try { await adapter.select?.(session!); }
-    catch (error) {
-      // A desktop client can hold an exclusive lock on its own thread.
-      if (!mcp || values.session || !adapter.create || !(error instanceof Error) || !error.message.includes('open in another client')) throw error;
-      session = await adapter.create();
-      await adapter.select?.(session);
-      mcp.fallback = true;
-    }
+    const activate = async (target: AgentAdapter, id: string, allowNew = false) => {
+      if (mcp && target.selectForTelegram) return target.selectForTelegram(id, allowNew);
+      await target.select?.(id);
+      return id;
+    };
+    const telegramDetail = () => !mcp || !adapter.telegramMode ? '' : adapter.telegramMode === 'copy'
+      ? 'Telegram is using a copy of the chat. Your laptop chat stays separate. '
+      : 'Telegram is using a new chat in this project without earlier messages. ';
+    session = await activate(adapter, session!, !values.session);
     abort.signal.throwIfAborted();
     const saveSelection = (id: string) => {
       active.session = id; active.agent = agent; active.observe = !adapter.prompt;
+      if (mcp) { mcp.agent = agent; mcp.session = id; mcp.fresh = false; }
       active.sessions = { ...active.sessions, [agent]: id };
       if (!mcp) { saveJson(configPath, active); remember(active); }
     };
     saveSelection(session!);
     const journal = new Journal(join(directory, active.journal));
     const live = new LiveQueue(journal, session!);
+    if (mcp?.pausedAt !== undefined) live.pausedAt = mcp.pausedAt;
     let syncedEpoch: number | undefined;
-    const syncEpoch = async () => { const epoch = live.epoch; if (syncedEpoch === epoch) return; await request(active.relay, '/stream', 'POST', active.credential, { epoch }, abort.signal); syncedEpoch = epoch; };
+    const syncEpoch = async () => {
+      const epoch = live.epoch;
+      if (syncedEpoch === epoch) return;
+      await request(active.relay, '/stream', 'POST', active.credential, { epoch }, abort.signal);
+      syncedEpoch = epoch;
+      if (mcp) { mcp.epoch = epoch; mcp.pausedAt = live.pausedAt; }
+    };
     await syncEpoch();
     const connected = () => live.receive({ type: 'activity', created: Date.now(), activity: { agent: adapter.label, session: live.root, kind: 'status', id: 'connected', state: 'Connected' } });
-    connected();
+    if (!mcp) connected();
     log(adapter.label + (adapter.prompt ? ' · Telegram controls enabled' : ' · Observation only'));
     log(`Streaming ${session}. Press Ctrl+C to stop. Activity remains queued locally during relay outages.`);
     try { log(liveStartupLine(resolveLiveConfig(directory))); } catch { /* Live share config is optional. */ }
@@ -274,20 +286,58 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       if (!legacyMenu) ids.unshift(live.pausedAt === undefined ? 'pause' : 'continue');
       return ids;
     };
-    const presence = () => ({ agent, session: activeSession, controls: !!adapter.control || fileOnly, features: features(), epoch: live.epoch });
-    if (mcp) {
-      await request(active.relay, '/commands/poll', 'POST', active.credential, { ...presence(), heartbeatOnly: true }, abort.signal);
-      mcp.status = () => ({ agent, session: activeSession, paused: live.pausedAt !== undefined });
-      if (mcp.fallback) live.receive({ type: 'activity', activity: { agent: adapter.label, session: activeSession, kind: 'notice', id: 'locked', text: 'Your desktop chat is locked. Telegram started a new chat. Use /sessions to switch.' } });
-    }
+    let view = new AgentView();
+    let panels = false, widgets = false, lastPanel = '', token = '', nextPanel = 0;
+    const currentView = () => view.render({
+      label: adapter.label, project: mcp ? basename(process.cwd()) : undefined,
+      features: features() ?? [], details: adapter.details?.(), readOnly: fileOnly,
+      mode: mcp ? adapter.telegramMode ?? 'shared' : undefined,
+      paused: live.pausedAt !== undefined, busy: adapter.busy?.() || agentWorking,
+      columns: display.columns, cards: display.cards,
+    });
+    const signature = (data: ReturnType<typeof currentView>) => JSON.stringify([agent, activeSession, live.epoch, data.signature]);
+    // Update one card per device. Coalesce fast tool events and do not send
+    // the prompt, raw tool arguments or individual skill names in presence.
+    const refreshPanel = async (initial = false) => {
+      if (!panels || (!initial && Date.now() < nextPanel)) return;
+      const data = currentView(), key = signature(data);
+      nextPanel = Date.now() + 500;
+      if (lastPanel === key) return;
+      const nonce = randomUUID().replaceAll('-', '').slice(0, 24);
+      const signal = AbortSignal.any([abort.signal, live.controller.signal, AbortSignal.timeout(initial ? 15000 : 4500)]);
+      try {
+        await request(active.relay, '/activity', 'POST', active.credential, {
+          kind: 'text', key: panelKey, id: 'panel-' + nonce, text: data.text, epoch: live.epoch,
+          panel: { token: nonce, columns: data.columns, actions: data.actions, cards: data.cards },
+        }, signal);
+        lastPanel = key; token = nonce;
+        nextPanel = Date.now() + 1200;
+      } catch (error) {
+        if (initial || (error instanceof ApiError && error.status === 401)) throw error;
+        // A delayed optional edit must not stop transcript delivery.
+        nextPanel = Date.now() + 1000 * Math.max(3, error instanceof ApiError ? error.retryAfter : 0);
+      }
+    };
+    const presence = () => ({ agent, session: activeSession, controls: !!adapter.control || fileOnly, features: features(), epoch: live.epoch, panel: true });
+    const subscribed = Promise.withResolvers<void>();
+    const negotiated = Promise.withResolvers<void>();
+    const poll = async (extra = {}) => {
+      const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { ...presence(), ...extra }, abort.signal);
+      panels = result.panel === true;
+      widgets = result.widgets === true;
+      negotiated.resolve();
+      if (mcp) mcp.lastSeen = Date.now();
+      return result;
+    };
     let turn = new AbortController();
     const switchTo = async (next: string, target = adapter, name = agent) => {
-      await target.select?.(next);
+      next = await activate(target, next, target !== adapter);
       if (abort.signal.aborted) throw new Error('Watcher stopped.');
       const old = adapter;
       turn.abort();
       turn = new AbortController();
       adapter = current = target;
+      view = new AgentView();
       agentWorking = false;
       live.switchRoot(next, name !== agent);
       agent = name; activeSession = next;
@@ -295,7 +345,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       if (old !== adapter) old.close?.();
       connected();
       await syncEpoch();
-      await request(active.relay, '/commands/poll', 'POST', active.credential, { ...presence(), heartbeatOnly: true }, abort.signal);
+      await poll({ heartbeatOnly: true });
       log('Now streaming ' + adapter.label + ' · ' + next);
     };
     const watching = (async () => {
@@ -303,24 +353,56 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
         const pass = turn;
         const signal = AbortSignal.any([abort.signal, pass.signal, ...(adapter.disconnected ? [adapter.disconnected] : [])]);
         try {
-          for await (const event of adapter.watch(activeSession, signal)) {
+          for await (const event of adapter.watch(activeSession, signal, subscribed.resolve)) {
             if (signal.aborted) break;
             const observed = activityFor(event);
+            if (observed && observed.session === activeSession) view.observe(observed);
             if (observed?.kind === 'status' && observed.session === activeSession) agentWorking = ['Running', 'Retrying'].includes(observed.state ?? '');
             if (live.receive(event)) void syncEpoch().catch(() => {});
           }
         } catch { /* Reconnection is handled inside adapter.watch; a turn abort ends the pass. */ }
         if (abort.signal.aborted) return;
         if (pass !== turn) continue;
-        if (adapter.disconnected?.aborted) { fatal = new Error(adapter.label + ' disconnected. Restart the watcher to resume.'); stop(); return; }
+        if (adapter.disconnected?.aborted) {
+          if (mcp) { mcp.retry = true; mcp.pausedAt = live.pausedAt; }
+          fatal = new Error(adapter.label + ' disconnected. Restart the watcher to resume.'); stop(); return;
+        }
         await delay(2000, undefined, { signal }).catch(() => {});
       }
     })();
+    if (mcp) {
+      // A valid link proves pairing only. Verify the agent stream and the
+      // authenticated command channel before announcing readiness.
+      const deadline = AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]);
+      try {
+        await Promise.race([subscribed.promise, new Promise<never>((_, reject) => {
+          deadline.throwIfAborted();
+          deadline.addEventListener('abort', () => reject(deadline.reason), { once: true });
+        })]);
+        await poll({ heartbeatOnly: true });
+        abort.signal.throwIfAborted();
+        const detail = telegramDetail();
+        if (live.pausedAt === undefined) {
+          await syncEpoch();
+          if (panels) await refreshPanel(true);
+          else await request(active.relay, '/activity', 'POST', active.credential, {
+            kind: 'text', id: 'ready-' + instance, key: 'mcp-ready-' + instance, epoch: live.epoch,
+            text: 'Connected to ' + adapter.label + ' · ' + basename(process.cwd()) + '\n' + detail + 'Ready for your task. Use /menu for controls.',
+          }, abort.signal);
+        }
+        abort.signal.throwIfAborted();
+        mcp.status = () => ({ agent, session: activeSession, paused: live.pausedAt !== undefined, sessionMode: adapter.telegramMode ?? 'shared' });
+      } catch (error) {
+        stop();
+        await watching;
+        throw fatal ?? error;
+      }
+    }
     const heartbeat = (async () => {
       if (fileOnly) return; // The command poll already keeps a read-only feed online.
       while (!abort.signal.aborted) {
         try {
-          await request(active.relay, '/commands/poll', 'POST', active.credential, { ...presence(), heartbeatOnly: true, typing: live.pausedAt === undefined && agentWorking }, abort.signal);
+          await poll({ heartbeatOnly: true, typing: live.pausedAt === undefined && agentWorking });
         } catch (error) {
           if (error instanceof ApiError && error.status === 401) { fatal = error; stop(); return; }
           if (error instanceof ApiError && error.status === 404) return;
@@ -332,17 +414,26 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     const commands = (async () => {
       while (!abort.signal.aborted) {
         try {
-          const result = await request(active.relay, '/commands/poll', 'POST', active.credential, presence(), abort.signal);
+          const result = await poll();
           if (typeof result.text === 'string' && result.text.trim()) {
             let ok = false, reply: string | undefined, format: 'html' | undefined;
             let buttons: Array<Array<{ text: string; data?: string; url?: string }>> | undefined;
             try {
-              const text = result.text.trim().replace(/^\/(\w+)@\w+(?=\s|$)/, '/$1');
-              if (/^\/pause$/i.test(text)) {
+              let text = result.text.trim().replace(/^\/(\w+)@\w+(?=\s|$)/, '/$1');
+              if (/^\/panel(?:\s|$)/.test(text)) {
+                const data = currentView();
+                const resolved = panels && lastPanel === signature(data) && panelCommand(text, token, data);
+                if (!resolved) throw new Error('These controls changed. Open /menu for the current agent.');
+                text = resolved;
+              }
+              if (/^\/menu(?: \d+)?$/i.test(text)) {
+                const page = menuPage(currentView(), Number(text.split(' ')[1]));
+                reply = page.text; buttons = page.buttons; format = 'html'; ok = true;
+              } else if (/^\/pause$/i.test(text)) {
                 live.setPaused(true);
                 await syncEpoch();
                 reply = 'Updates paused. Work can continue on your laptop. Use /continue to follow the latest chat in this project. Skipped activity will stay muted.';
-                buttons = [[{ text: 'Continue updates', data: '/continue' }, { text: 'Choose chat', data: '/sessions' }]];
+                buttons = [[{ text: 'Continue updates', data: '/continue' }, ...(features()?.includes('sessions') ? [{ text: 'Choose chat', data: '/sessions' }] : [])]];
                 ok = true;
               } else if (live.pausedAt !== undefined && /^\/(continue|conutine|resume)$/i.test(text)) {
                 const next = resumeChat(await adapter.sessions(), activeSession, live.pausedAt);
@@ -353,16 +444,13 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                   if (next.id !== activeSession) await switchTo(next.id);
                   live.setPaused(false);
                   await syncEpoch();
-                  reply = 'Updates resumed in ' + adapter.label + ' · ' + next.name.slice(0, 140) + '. Only new activity will appear.';
-                  buttons = [[{ text: 'Change chat', data: '/sessions' }, { text: 'Pause', data: '/pause' }]];
+                  reply = 'Updates resumed in ' + adapter.label + ' · ' + next.name.slice(0, 140) + '. ' + telegramDetail() + 'Only new activity will appear.';
+                  buttons = [[...(features()?.includes('sessions') ? [{ text: 'Change chat', data: '/sessions' }] : []), { text: 'Pause', data: '/pause' }]];
                 }
                 ok = true;
               } else if (fileOnly) {
                 // Never route file watcher input to an agent or machine control.
-                if (text === '/menu') {
-                  reply = 'Read-only activity feed.';
-                  buttons = controlButtons(features() ?? []);
-                } else if (agent === 'codex' && !values.events && /^\/sessions(?: \d+)?$/.test(text)) {
+                if (agent === 'codex' && !values.events && /^\/sessions(?: \d+)?$/.test(text)) {
                   const chats = await adapter.sessions();
                   const page = Math.min(Math.max(1, Number(text.split(' ')[1]) || 1), Math.max(1, Math.ceil(chats.length / 8)));
                   reply = 'Choose a read-only Codex chat. Page ' + page;
@@ -394,7 +482,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                     { text: 'Cancel', data: '/menu' }]];
                 } else {
                   if (agentWorking || adapter.busy?.()) throw new Error('Wait for the run to finish or use /stop.');
-                  const target = await agentAdapter(choice, { url: values['opencode-url'], signal: abort.signal });
+                  const target = await agentAdapter(choice, { url: values['opencode-url'], signal: abort.signal, project });
                   try {
                     const list = confirm === 'fresh' ? [] : (await target.sessions()).filter(s => !s.parent && s.directory && projectPath(s.directory) === projectPath(process.cwd()));
                     const next = confirm === 'fresh' ? await target.create?.() : list.find(s => s.id === active.sessions?.[choice])?.id ??
@@ -402,8 +490,8 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                     if (!next) throw new Error('Open a chat in this project locally first.');
                     await switchTo(next, target, choice);
                   } finally { if (current !== target) target.close?.(); }
-                  reply = 'Connected to ' + adapter.label + '. Send a task or open /menu.';
-                  buttons = [[{ text: 'Menu', data: '/menu' }, { text: 'Sessions', data: '/sessions' }]];
+                  reply = 'Connected to ' + adapter.label + '. ' + telegramDetail() + 'Send a task or open /menu.';
+                  buttons = menuPage(currentView(), 1).buttons;
                 }
                 ok = true;
               } else if (/^\/(settings|ui)(\s|$)/i.test(text)) {
@@ -413,7 +501,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 if (option === 'plain') display.cards = false;
                 if (option === 'cards') display.cards = true;
                 saveJson(displayPath, display);
-                reply = `Display settings\nModels: ${display.columns} per row\nControls: ${display.cards ? 'formatted cards' : 'plain text'}\nChat colours and fonts are controlled in Telegram settings.\nOther views: /menu, /app`;
+                reply = `Display settings\nControls and models · ${display.columns} per row\nStyle · ${display.cards ? 'formatted cards' : 'plain text'}\nTelegram controls chat colours and fonts.\nOpen /menu for all controls.`;
                 buttons = [[{ text: 'One per row', data: '/ui one' }, { text: 'Two per row', data: '/ui two' }], [{ text: 'Plain text', data: '/ui plain' }, { text: 'Formatted cards', data: '/ui cards' }]];
                 ok = true;
               } else if (/^\/ghost(\s|$)/i.test(text)) {
@@ -455,11 +543,12 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 const control = await adapter.control(activeSession, text, abort.signal);
                 ok = true;
                 reply = control.text.slice(0, 4600);
-                buttons = text === '/menu' && adapter.features ? controlButtons(features()!) : control.buttons;
+                buttons = control.buttons;
                 if (buttons && display.columns === 1 && /^\/(models|model)(\s|$)/.test(text)) buttons = buttons.flat().map(button => [button]);
                 format = 'html';
                 if (control.session && !abort.signal.aborted) {
                   if (control.session !== activeSession) await switchTo(control.session);
+                  if (telegramDetail()) reply += '\n' + telegramDetail().trim();
                   if (live.pausedAt !== undefined) {
                     live.setPaused(false);
                     await syncEpoch();
@@ -505,12 +594,19 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       }
     })();
     const delivery = (async () => {
+      // Give the first poll a chance to negotiate the live card before
+      // sending the legacy Connected message. A slow relay cannot block it.
+      await Promise.race([negotiated.promise, delay(800, undefined, { ref: false })]);
       while (!abort.signal.aborted) {
         try {
           const generation = live.epoch, turn = live.controller.signal;
           await syncEpoch();
           try {
-            await journal.drain((action: Action) => request(active.relay, '/activity', 'POST', active.credential, { ...action, epoch: generation }, AbortSignal.any([abort.signal, turn])), AbortSignal.any([abort.signal, turn]));
+            await refreshPanel();
+            await journal.drain(async (action: Action) => {
+              if (action.kind === 'status' && panels && lastPanel && !widgets) return;
+              await request(active.relay, '/activity', 'POST', active.credential, { ...action, epoch: generation }, AbortSignal.any([abort.signal, turn]));
+            }, AbortSignal.any([abort.signal, turn]));
           } catch (error) { if (!turn.aborted) throw error; }
           await delay(50, undefined, { signal: abort.signal });
         } catch (error) {

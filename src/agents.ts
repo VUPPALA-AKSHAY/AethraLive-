@@ -9,10 +9,10 @@ import { remoteAgents, runtimeCatalog, type RuntimeId } from './catalog.js';
 
 export const RUNTIMES = remoteAgents;
 export const AGENTS = [...RUNTIMES, 'jsonl'];
-export async function agentAdapter(name: string, options: { url?: string; events?: string; session?: string; observe?: boolean; signal?: AbortSignal } = {}): Promise<AgentAdapter> {
+export async function agentAdapter(name: string, options: { url?: string; events?: string; session?: string; observe?: boolean; signal?: AbortSignal; project?: string } = {}): Promise<AgentAdapter> {
   if (name === 'codex' && (options.events || options.observe)) return codexAdapter(options.events);
   if (options.observe || (options.events && name !== 'jsonl')) throw new Error('File observation is available for Codex and JSONL only.');
-  if (name === 'opencode') return openCodeAdapter(options.url);
+  if (name === 'opencode') return openCodeAdapter(options.url, options.project);
   if (Object.hasOwn(runtimeCatalog, name) && name !== 'opencode') {
     const { launchAcp, launchers } = await import('./acp.js');
     return launchAcp(launchers[name as Exclude<RuntimeId, 'opencode'>](), options.signal);

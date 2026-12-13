@@ -1,4 +1,6 @@
 export const MCP_LEASE_MS = 120_000;
+export const mcpStarting = 'Telegram approved. Connecting to your coding agent automatically. Wait for the ready message before sending a task. Keep your coding app open.';
+export const mcpReconnecting = 'Reconnecting to your coding agent. Keep the app open. If it closed, ask it to reconnect AethraLive. Your message was not queued.';
 // Twelve random base32 characters (60 bits); visually ambiguous characters omitted.
 const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 export function pairingCode(bytes: Uint8Array): string {

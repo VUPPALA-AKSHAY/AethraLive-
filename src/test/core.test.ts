@@ -8,6 +8,7 @@ import { Store } from '../store.js';
 import { createRelay } from '../relay.js';
 import { TelegramError, Telegram, type TelegramApi } from '../telegram.js';
 import { Journal } from '../local.js';
+import { activityDelivery } from '../telegram-format.js';
 import { MAX_TEXT, DOCUMENT_CHUNK, render, telegramText, type Action } from '../protocol.js';
 import { fromClient } from '../adapter.js';
 
@@ -98,6 +99,70 @@ test('relay sends and edits only the authenticated device chat; acknowledgements
     await assert.rejects(relay.deliver(a.device, { ...frame, id: '2:0' }), /revoked/);
     assert.equal(f.store.authenticate(b.credential).chat, '202');
   } finally { f.cleanup(); }
+});
+
+test('rich tables edit the original message and retry as labeled rows only on explicit rejection', async () => {
+  const f = fixture();
+  try {
+    const telegram = new FakeTelegram(), relay = createRelay(f.store, telegram, 'test_bot');
+    const { device } = paired(f.store);
+    const intro = { kind: 'text' as const, key: 'reply', id: 'intro', text: '## Results' };
+    const table = intro.text + '\n| Agent | Result |\n| :--- | ---: |\n| Codex | **Passed** |';
+    await relay.deliver(device, intro);
+    await relay.deliver(device, { ...intro, id: 'first', text: table });
+    const edit = telegram.calls[1];
+    assert.equal(edit.method, 'editMessageText');
+    assert.equal(edit.data.message_id, 1);
+    assert.equal(edit.data.text, undefined);
+    assert.match((edit.data.rich_message as any).html, /<table .*<th>Agent<\/th>.*<td align="right"><b>Passed<\/b>/);
+    telegram.failure = new TelegramError(400);
+    await relay.deliver(device, { ...intro, id: 'second', text: table + '\n| Claude | OK |' });
+    assert.equal(telegram.calls[2].data.message_id, 1);
+    assert.match(String(telegram.calls[2].data.text), /<b>Agent<\/b>  Claude/);
+    telegram.failure = new TelegramError(429);
+    const next = { ...intro, key: 'next', id: 'third', text: table };
+    await assert.rejects(relay.deliver(device, next), /429/);
+    await relay.deliver(device, next);
+    assert.equal(telegram.calls[3].method, 'sendRichMessage');
+    assert.equal(telegram.calls.length, 4);
+  } finally { f.cleanup(); }
+});
+
+test('tables, tool cards and code blocks escape untrusted content without dropping cells', () => {
+  const table = 'Item | Value\n---|---\nA\\|B | `x|y`\n中 | <img src="https://invalid"> & 🟢';
+  const layout = activityDelivery({ text: table }, '1');
+  const rich = layout.rich!.data.rich_message.html;
+  assert.match(rich, /A\|B.*<code>x\|y<\/code>/);
+  assert.match(rich, /中.*&lt;img.*&gt; &amp; 🟢/);
+  assert.doesNotMatch(rich, /<img|<a /);
+  const tool = activityDelivery({ format: 'tool', title: '<Shell> · Completed', text: table + '\n' + 'log\n'.repeat(10) }, '1');
+  assert.match(tool.rich!.data.rich_message.html, /^<details><summary>&lt;Shell&gt;.*<table /);
+  assert.match(tool.basic.data.text, /<blockquote expandable>/);
+  const code = activityDelivery({ text: '```md\n' + table + '\n```' }, '1');
+  assert.equal(code.rich, undefined);
+  assert.match(code.basic.data.text, /<pre><code class="language-md">Item \| Value/);
+  assert.equal(activityDelivery({ text: 'echo x | sort\n1 | 2' }, '1').rich, undefined);
+  const grid = activityDelivery({ text: 'Output\n┌───┐\n│\x1b[32mOK \x1b[0m│\n└───┘' }, '1');
+  assert.equal(grid.basic.data.text, 'Output\n<pre>┌───┐\n│OK │\n└───┘</pre>');
+});
+
+test('streamed table chunks preserve row boundaries, headings and every value', () => {
+  const header = '| ID | Value |\n| --- | --- |\n';
+  const rows = Array.from({ length: 180 }, (_, n) => '| row-' + n + ' | ' + '🟢'.repeat(9) + ' |\n');
+  const text = header + rows.join('');
+  const rendered = new Map<string, string>();
+  let state = {};
+  for (let i = 0; i < text.length; i += 93) {
+    const result = render({ type: 'session.text.delta', data: { sessionID: 's', delta: text.slice(i, i + 93) } }, i, state);
+    state = result.state;
+    for (const a of result.actions) if (a.kind === 'text') rendered.set(a.key, a.text);
+  }
+  assert.ok(rendered.size > 1);
+  for (const value of rendered.values()) {
+    assert.ok(value.startsWith(header) && value.length <= MAX_TEXT && value.isWellFormed());
+    assert.match(activityDelivery({ text: value }, '1').rich!.data.rich_message.html, /<th>ID<\/th>/);
+  }
+  assert.equal([...rendered.values()].map(v => v.slice(header.length)).join(''), rows.join(''));
 });
 
 test('journal retains unsent events across restart and resumes the same live message', async () => {

@@ -19,7 +19,10 @@ export function openCodeFeatures(client: Client): ControlId[] {
 }
 
 /** Uses documented OpenCode APIs only; Telegram input is never shell-evaluated. */
-export function openCodeControls(client: Client) {
+export function openCodeControls(client: Client, allowed: (directory?: string) => boolean = () => true) {
+  const checkProject = (directory?: string) => {
+    if (!allowed(directory)) throw new Error('Chat unavailable in the connected project. Choose a chat in /sessions.');
+  };
   const answers = new Map<string, Record<string, string | number | boolean | string[]>>();
   const actions = new Map<string, string>();
   const actionPrefix = randomBytes(6).toString('hex');
@@ -111,6 +114,7 @@ export function openCodeControls(client: Client) {
     if (name === 'summarize') name = 'compact';
     if (name === 'fork') {
       const forked = await client.session.fork({ sessionID }, options);
+      checkProject(forked.location?.directory);
       return { text: `Fork created: ${esc(forked.title ?? forked.id)}`, session: forked.id, buttons: [back()] };
     }
     if (name === 'btw') {
@@ -158,7 +162,7 @@ export function openCodeControls(client: Client) {
       const rows: Array<{ id: string; title: string }> = []; let cursor: string | undefined;
       do {
         const result = await client.session.list({ cursor, limit: 100 }, options);
-        rows.push(...result.data.map(s => ({ id: s.id, title: s.title ?? 'Untitled' })));
+        rows.push(...result.data.filter(s => allowed(s.location?.directory)).map(s => ({ id: s.id, title: s.title ?? 'Untitled' })));
         cursor = result.cursor.next ?? undefined;
       } while (cursor);
       const listed = page(rows, arg);
@@ -177,6 +181,7 @@ export function openCodeControls(client: Client) {
     }
     if (name === 'continue') {
       const target = await client.session.get({ sessionID: arg }, options);
+      checkProject(target.location?.directory);
       return {
         text: card('✅', 'CHAT SELECTED', [
           `<b>${esc(clip(oneLine(target.title ?? target.id), 60))}</b>`,
@@ -190,7 +195,9 @@ export function openCodeControls(client: Client) {
     }
     if (name === 'new') {
       const old = await current();
+      checkProject(old.location?.directory);
       const created = await client.session.create({ location: old.location, title: arg || undefined, agent: old.agent, model: old.model }, options);
+      checkProject(created.location?.directory);
       return {
         text: card('✨', 'NEW CHAT CREATED', [
           `<b>${esc(clip(oneLine(created.title ?? 'Untitled'), 60))}</b>`,

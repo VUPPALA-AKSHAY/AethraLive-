@@ -2,6 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openCodeControls } from '../controls.js';
 import { cleanUi } from '../display.js';
+import { fromClient } from '../adapter.js';
+
+test('MCP project scope covers OpenCode discovery, Telegram menus and direct chat IDs', async () => {
+  const chats = [
+    { id: 'a', title: 'Allowed', location: { directory: process.cwd() } },
+    { id: 'b', title: 'Private', location: { directory: process.cwd() + '/other' } },
+    { id: 'c', title: 'Unknown' },
+  ];
+  const adapter = fromClient({ session: {
+    list: async () => ({ data: chats, cursor: {} }),
+    get: async ({ sessionID }: { sessionID: string }) => chats.find(s => s.id === sessionID),
+  } } as any, process.cwd());
+  const control = (text: string) => adapter.control!('a', text, new AbortController().signal);
+  assert.deepEqual((await adapter.sessions()).map(s => s.id), ['a']);
+  const menu = JSON.stringify(await control('/sessions'));
+  assert.match(menu, /Allowed/);
+  assert.doesNotMatch(menu, /Private|Unknown/);
+  assert.equal((await control('/continue a')).session, 'a');
+  await assert.rejects(control('/continue b'), /connected project/);
+  await assert.rejects(control('/continue c'), /connected project/);
+});
 
 test('skills and MCP buttons execute only live, validated adapter capabilities', async () => {
   const calls: unknown[] = [];

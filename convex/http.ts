@@ -1,11 +1,12 @@
 import { httpRouter } from "convex/server";
 import { cleanUi } from "../src/display";
 import { miniAppHtml } from "./miniapp";
-import { activityText } from "../src/telegram-format";
+import { activityDelivery } from "../src/telegram-format";
+import { panelKey, panelMarkup, panelText, validPanel } from "../src/telegram-ui";
 import { httpAction, type ActionCtx } from "./_generated/server";
 import { commandMenu, controlButtons, isControl, validPresence, inlineKeyboard, replyMarkup, type TelegramButton } from "../src/catalog";
 import { internal } from "./_generated/api";
-import { pairingCode, normalizeCode, pairingInput, pairingHelp } from "../src/pairing";
+import { pairingCode, normalizeCode, pairingInput, pairingHelp, mcpStarting, mcpReconnecting } from "../src/pairing";
 
 const http = httpRouter();
 http.route({ path: "/app", method: "GET", handler: httpAction(async () => new Response(miniAppHtml, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })) });
@@ -118,7 +119,7 @@ http.route({ path: "/pairings", method: "POST", handler: httpAction(async (ctx, 
   if (typeof body?.name !== "string" || !body.name.trim()) return json(400, { error: "Device name required." });
   const token = secret(), poll = secret(), credential = secret(), now = Date.now(), expires = now + 600000;
   const code = pairingCode(crypto.getRandomValues(new Uint8Array(12)));
-  const ok = await ctx.runMutation(internal.state.limitedPair, { ...(body.mcp === true ? { mcp: true } : {}), tokenHash: await digest(token), codeHash: await digest(normalizeCode(code)!), pollHash: await digest(poll), credentialHash: await digest(credential), name: body.name.slice(0, 100), now, expires });
+  const ok = await ctx.runMutation(internal.state.limitedPair, { ...(body.mcp === true ? { mcp: true } : { codeHash: await digest(normalizeCode(code)!) }), tokenHash: await digest(token), pollHash: await digest(poll), credentialHash: await digest(credential), name: body.name.slice(0, 100), now, expires });
   if (!ok) return json(429, { error: "Too many pairing attempts.", retryAfter: 60 });
   return json(201, { ...(body.mcp === true ? { mcp: true } : { token, code }), poll, credential, expires, url: `https://t.me/${username}?start=${token}` });
 }) });
@@ -174,7 +175,8 @@ const plainText = (value: string) => value
   .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 const validId = (value: unknown) => typeof value === "string" && /^[\w:.-]{1,150}$/.test(value);
 function validAction(a: any): boolean {
-  if (!a || typeof a !== "object" || Array.isArray(a) || Object.keys(a).some(k => !["kind", "id", "key", "text", "filename", "base64", "status", "format", "title", "epoch"].includes(k))) return false;
+  if (!a || typeof a !== "object" || Array.isArray(a) || Object.keys(a).some(k => !["kind", "id", "key", "text", "filename", "base64", "status", "format", "title", "epoch", "panel"].includes(k))) return false;
+  if (a.panel !== undefined && (a.kind !== 'text' || a.key !== panelKey || !validPanel(a.panel))) return false;
   if (!validId(a.id) || !Number.isSafeInteger(a.epoch) || a.epoch < 0 || (a.format !== undefined && !["plain", "thought", "tool"].includes(a.format)) || (a.title !== undefined && (typeof a.title !== "string" || a.title.length > 200))) return false;
   if (a.kind === "text") return validId(a.key) && typeof a.text === "string" && a.text.length > 0 && a.text.length <= 3600;
   if (a.kind === "document") return typeof a.filename === "string" && /^[\w.-]{1,150}$/.test(a.filename) && typeof a.base64 === "string" && a.base64.length <= 750000 && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(a.base64);
@@ -201,6 +203,7 @@ http.route({ path: "/activity", method: "POST", handler: httpAction(async (ctx, 
   let success = false, message: number | undefined;
   try {
     let body: string | FormData, method: string;
+    let fallback: ReturnType<typeof activityDelivery>['basic'] | undefined;
     const headers: Record<string, string> = {};
     if (a.kind === "document") {
       method = "sendDocument";
@@ -209,16 +212,28 @@ http.route({ path: "/activity", method: "POST", handler: httpAction(async (ctx, 
       form.set("chat_id", claim.chat!); form.set("document", new Blob([bytes]), a.filename); body = form;
     } else {
       method = claim.message === undefined ? "sendMessage" : "editMessageText";
-      let text: string;
-      if (a.kind === "status") text = `<b>${html(a.status.event || "Agent")} · ${html(a.status.state)}</b>` + (a.status.detail && a.status.detail !== a.status.state ? `\n${html(a.status.detail)}` : "");
-      else text = activityText(a);
       headers["content-type"] = "application/json";
       const questionButtons = a.kind === 'text' && a.format === 'tool' && /^questions? · (Running|Preparing)$/i.test(a.title ?? '')
         ? { inline_keyboard: [[{ text: 'Answer questions', callback_data: '/questions' }]] } : { inline_keyboard: [] };
-      body = JSON.stringify({ chat_id: claim.chat, ...(claim.message === undefined ? {} : { message_id: claim.message }), text, parse_mode: "HTML", disable_notification: true, link_preview_options: { is_disabled: true }, reply_markup: questionButtons });
+      if (a.kind === "status") {
+        const text = `<b>${html(a.status.event || "Agent")} · ${html(a.status.state)}</b>` + (a.status.detail && a.status.detail !== a.status.state ? `\n${html(a.status.detail)}` : "");
+        body = JSON.stringify({ chat_id: claim.chat, ...(claim.message === undefined ? {} : { message_id: claim.message }), text, parse_mode: "HTML", disable_notification: true, link_preview_options: { is_disabled: true }, reply_markup: questionButtons });
+      } else if (a.panel) {
+        body = JSON.stringify({ chat_id: claim.chat, ...(claim.message === undefined ? { disable_notification: true } : { message_id: claim.message }),
+          text: panelText(a.text, a.panel.cards), parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: panelMarkup(a.panel) });
+      } else {
+        const { rich, basic } = activityDelivery(a, claim.chat!, claim.message, questionButtons);
+        method = (rich ?? basic).method;
+        body = JSON.stringify((rich ?? basic).data);
+        if (rich) fallback = basic;
+      }
     }
-    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers, body, signal: AbortSignal.timeout(45000) });
-    const result: any = await response.json();
+    const send = async (method: string, body: string | FormData) => (await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: "POST", headers, body, signal: AbortSignal.timeout(45000) })).json() as Promise<any>;
+    let result = await send(method, body);
+    if (fallback && !result.ok && [400, 404].includes(result.error_code) && !String(result.description).includes('message is not modified')) {
+      method = fallback.method;
+      result = await send(method, JSON.stringify(fallback.data));
+    }
     if (!result.ok && !(method === "editMessageText" && result.error_code === 400 && String(result.description).includes("message is not modified"))) return json(result.error_code === 429 ? 429 : 502, { error: "Telegram rejected the request.", retryAfter: result.parameters?.retry_after ?? 1 });
     message = claim.message ?? result.result?.message_id;
     success = true;
@@ -259,7 +274,8 @@ http.route({ path: "/commands/poll", method: "POST", handler: httpAction(async (
     const device = await ctx.runQuery(internal.state.device, { credentialHash: await digest(token) });
     if (device) await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendChatAction`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: device.chat, action: 'typing' }), signal: AbortSignal.timeout(3000) }).catch(() => {});
   }
-  return json(200, 'text' in result && result.text ? { text: result.text, id: result.id, user: result.user } : {});
+  return json(200, { ...(body.panel === true ? { panel: true } : {}),
+    ...('text' in result && result.text ? { text: result.text, id: result.id, user: result.user } : {}) });
 }) });
 
 http.route({ path: "/commands/result", method: "POST", handler: httpAction(async (ctx, req) => {
@@ -345,7 +361,9 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
   } else if (match) {
     const paired = await ctx.runMutation(internal.state.consumePairUpdate, { updateId: update.update_id, tokenHash: await digest(match.code ?? match.token!), code: Boolean(match.code), chat: String(m.chat.id), user: String(from.id), now: Date.now() });
     if (paired === "duplicate") return json(200, { ok: true });
-    reply = paired === 'paired' ? 'AethraLive paired. Keep your MCP connection or CLI watcher open. Once connected, send a task or use /sessions to choose a chat. Use /pause to mute activity and /continue to resume.'
+    const device = paired === 'paired' ? await ctx.runQuery(internal.state.viewerDevice, { user: String(from.id) }) : null;
+    reply = device?.leaseUntil !== undefined ? mcpStarting
+      : paired === 'paired' ? 'AethraLive paired. Keep your CLI watcher open. Once connected, send a task or use /sessions to choose a chat. Use /pause to mute activity and /continue to resume.'
       : paired === 'already' ? 'This laptop is already connected to this Telegram account. Send /start to check connection status.'
       : paired === 'limited' ? 'Too many code attempts. Wait one minute and try the code shown on your laptop.'
       : 'This code is expired, revoked, or unavailable. Request a fresh link from your MCP agent or use the latest code in your laptop terminal.';
@@ -355,10 +373,10 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     reply = "All your AethraLive devices have been revoked. Any active Ghost Mode session restores the laptop's original power settings automatically within seconds.";
   } else if (/^\/(?:pair|start)\s|^AL-/i.test(text)) reply = 'The pairing code was not recognized. Copy the complete AL- code from your laptop.\n' + pairingHelp;
   else if (text) {
-    reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(from.id), chat: String(m.chat.id), text, now: Date.now(), ...(callback && Number.isSafeInteger(m.message_id) ? { sourceMessage: m.message_id } : {}) }) ?? undefined;
+    reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(from.id), chat: String(m.chat.id), text, now: Date.now(), ...(callback && !text.startsWith('/panel ') && Number.isSafeInteger(m.message_id) ? { sourceMessage: m.message_id } : {}) }) ?? undefined;
   }
   if (reply?.startsWith('Command queued for ') || reply?.startsWith('Task queued for ')) reply = undefined;
-  if (reply && (text === '/start' || text === '/help')) {
+  if (reply && reply !== mcpStarting && reply !== mcpReconnecting && (text === '/start' || text === '/help')) {
     directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Devices', data: '/devices' }]];
     // The first message a user sees should look like a product, not a log line.
     if (reply.startsWith('Connected.')) {

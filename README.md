@@ -38,12 +38,14 @@ Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiv
 ## ✨ Features
 
 - **Readable streaming replies** — assistant text appears directly; IDs, JSON envelopes, model metadata, usage accounting and lifecycle bookkeeping never surface as chat messages.
-- **Expandable thoughts & tool cards** — native Telegram block quotations; tool start, input and completion update the same card.
+- **Telegram tables** — Markdown tables use native rich messages with a labeled fallback. Console grids and fenced code keep a fixed-width font.
+- **Expandable thoughts and tool cards** — tool start, input and completion update the same card. Long results collapse under the tool name.
 - **Full output attachments** — large tool outputs become `.txt` attachments with the actual content; files over 512 KiB split into byte parts.
 - **Automatic pause** — interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation; the next `Running` event resumes delivery.
 - **Two-way prompting** — use `/runtimes` to choose a coding agent and `/sessions` to choose one of its chats.
 - **Agent Live View** — the `/app` mini app can stream your laptop's screen to your phone in real time while the agent works, like joining your own screen share. Start it with `/screen on` (or from the app), watch it in the app, stop with `/screen off`; frames are transient and deleted from the relay within a minute.
 - **Native Telegram controls** — the `/` command menu and menu button open paginated inline keyboards for sessions, devices, agents, models, project commands, permissions, forms and Ghost Mode. Button navigation edits one message instead of posting raw command lists.
+- **Adaptive live card** — one Telegram card shows the current agent, state and the four most useful buttons, and rewrites itself in place when the agent changes, a permission arrives, a tool runs or you pause. A stale button is refused instead of acting on a different session.
 - **Multi-device support** — `/devices` and `/use <device-id>` resolve ambiguity across active devices.
 - **Ghost Mode (Windows)** — keep the laptop awake with the lid closed, reversible, with recovery agent.
 - **Status widgets** — native private status cards with expandable session details; automatic fallback.
@@ -59,7 +61,9 @@ Requires **Node.js 24+** and an existing supported coding agent.
 
 ### Connect through MCP
 
-With AethraLive registered as a local stdio MCP server, ask your coding agent **“Set up AethraLive for this project in Telegram.”** Open the private link it returns and tap **Start** in Telegram. Anyone who uses the link first can control the agent, so keep it private. There is no QR scan or code to type. The link expires in ten minutes.
+Share the AethraLive guide or configuration with your coding agent and ask to connect in your own words. **“Connect this MCP”** is enough context. Once the local stdio tools are loaded, the agent should call `aethralive_setup` for this project. Some hosts require a reload before new tools become available. Registration alone leaves Telegram disconnected.
+
+Open the private link and tap **Start** in Telegram. The first person to use it can control the agent, so keep it private. The link expires in ten minutes. Wait for **Ready for your task** before sending a message. The watcher starts automatically. You don’t need a separate terminal, a QR scan or a pairing code. The agent can confirm the connection with `aethralive_status`.
 
 For a source checkout, build with `npm run build`. Register the command `node` with arguments like these, using absolute paths for the build and the project to follow.
 
@@ -76,6 +80,8 @@ For a source checkout, build with `npm run build`. Register the command `node` w
 
 Use the equivalent stdio settings in hosts with a different config format. The installed CLI entry point is `aethralive mcp`. Add `--agent codex`, `--agent claude`, `--agent antigravity` or `--agent opencode` to choose a default. The server can also recognize the client name or accept the agent in the setup tool. It requires the updated Convex or local relay. Use `--relay URL` to select a self-hosted relay.
 
+- OpenCode shares its running chat. For Codex, Claude Code and Antigravity, MCP asks ACP to copy the selected project chat before sending tasks. The laptop keeps its original chat. Both sides can work at once and see the same files, but later messages stay separate. Avoid editing the same file in both chats at once.
+- If copying is unavailable, automatic setup can start a blank project chat and tells you in Telegram. Explicit chat selection never silently switches to a blank chat. Use `/sessions` to copy a more recent laptop conversation. The MCP status field `sessionMode` reports `shared`, `copy` or `new`.
 - Ask the agent to check `aethralive_status` or call `aethralive_disconnect`. Closing the MCP transport disconnects its temporary Telegram device. A separately paired CLI watcher stays paired.
 - Send **`/pause`** to mute activity while working on the laptop. **`/continue`** follows the most recently updated main chat in the same project since the pause, when that information is available. Skipped output stays skipped. A quiet tab switch may be invisible to the agent. Use **`/sessions`** to pick the exact chat.
 - Pausing keeps the connection and any running task alive. It does not stop screen sharing. Use `/live off` or `/screen off` separately.
@@ -138,7 +144,7 @@ Run the watcher in the project directory. Sign in to the chosen agent locally fi
 ### Switching and using agents
 
 - In Telegram, choose **Switch coding agent** in `/menu`, or send `/runtimes`. Confirm the agent to resume its saved project chat, or choose **New chat** for a fresh ACP session. Each agent keeps its own history. The OpenCode `/agents` picker still selects roles within OpenCode.
-- ACP runs over local standard input and output. The watcher lists chats for the directory it started in, resumes one when supported, and starts a new one if none exist. If another client has locked a chat, close it there, choose another with `--select-session`, or use `--new`. AethraLive streams turns it starts. Existing desktop windows may have separate sessions.
+- ACP runs over local standard input and output. The standalone CLI can resume an existing chat directly, which may take control from another client. Use MCP to work alongside the laptop chat, or pass `--new` to the CLI for a blank chat. AethraLive streams the ACP turns it starts.
 - `/skills` shows advertised skills. Agents that expose skills as ordinary slash commands get a combined list. Choose a skill and send a task to use it once, or use `/unskill` to clear the selection. OpenCode uses its own skill loader.
 - `/commands` shows the agent’s [advertised commands](https://agentclientprotocol.com/protocol/v1/slash-commands). Open a command to see its arguments, then send `/run NAME [arguments]`. Model selection, MCP, plugins, fork and compact appear when the agent exposes them. Terminal-only shortcuts may be absent.
 - `/permissions` lets you allow a single action or deny a pending request. ACP runs accept one task at a time. Use `/stop` or wait for completion before sending another task. During a runtime change, requests addressed to the previous agent are skipped and the relay asks you to resend.

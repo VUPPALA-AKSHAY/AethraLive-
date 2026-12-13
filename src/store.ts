@@ -32,7 +32,7 @@ export class Store {
     const code = pairingCode(randomBytes(12));
     const expires = Date.now() + 10 * 60_000;
     this.db.prepare('INSERT INTO pairings(token,poll,credential,name,expires,code,mcp) VALUES(?,?,?,?,?,?,?)')
-      .run(hash(token), hash(poll), hash(credential), name.slice(0, 100), expires, hash(normalizeCode(code)!), Number(mcp));
+      .run(hash(token), hash(poll), hash(credential), name.slice(0, 100), expires, mcp ? null : hash(normalizeCode(code)!), Number(mcp));
     return { token, code, poll, credential, expires };
   }
   pair(token: string, chat: string, user: string): boolean {
@@ -41,7 +41,7 @@ export class Store {
       if (chat !== user) { this.db.exec('ROLLBACK'); return false; }
       const code = normalizeCode(token);
       const row = this.db.prepare(code ? 'SELECT * FROM pairings WHERE code=?' : 'SELECT * FROM pairings WHERE token=?').get(hash(code ?? token)) as any;
-      if (!row || row.device || row.expires < Date.now()) { this.db.exec('ROLLBACK'); return false; }
+      if (!row || row.device || row.expires < Date.now() || (row.mcp && code)) { this.db.exec('ROLLBACK'); return false; }
       const id = secret();
       this.db.prepare('INSERT INTO devices(id,credential,chat,user,name,leaseUntil) VALUES(?,?,?,?,?,?)').run(id, row.credential, chat, user, row.name, row.mcp ? Date.now() + MCP_LEASE_MS : null);
       if (row.mcp) this.setSetting('device:' + user, id);
@@ -52,6 +52,11 @@ export class Store {
   cancelMcp(poll: string) {
     const pair = this.db.prepare('DELETE FROM pairings WHERE poll=? AND mcp=1 RETURNING device').get(hash(poll));
     if (pair?.device) this.revoke(String(pair.device));
+  }
+  selectedMcp(user: string) {
+    const id = this.setting('device:' + user);
+    return id && this.db.prepare('SELECT id FROM devices WHERE id=? AND user=? AND chat=? AND revoked=0 AND leaseUntil>?')
+      .get(id, user, user, Date.now()) ? id : undefined;
   }
   renewLease(id: string) {
     const now = Date.now();

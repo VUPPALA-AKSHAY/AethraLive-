@@ -1,7 +1,9 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { HttpError, Store, hash, type Device } from './store.js';
-import { MAX_TEXT, telegramText, escapeHtml, type Action } from './protocol.js';
+import { MAX_TEXT, escapeHtml, type Action } from './protocol.js';
+import { activityDelivery } from './telegram-format.js';
+import { panelKey, panelMarkup, panelText, validPanel } from './telegram-ui.js';
 import { TelegramError, type TelegramApi } from './telegram.js';
 import { WIDGET_HTML, widgetData, type WidgetStatus } from './widget.js';
 import { pairingInput, pairingHelp } from './pairing.js';
@@ -22,7 +24,8 @@ function respond(res: ServerResponse, status: number, value: unknown) {
 }
 function equal(a: string, b: string) { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); }
 function action(input: any): Action {
-  if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['kind', 'id', 'key', 'text', 'filename', 'base64', 'status', 'format', 'title', 'epoch'].includes(k))) throw new HttpError(400, 'Invalid action.');
+  if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['kind', 'id', 'key', 'text', 'filename', 'base64', 'status', 'format', 'title', 'epoch', 'panel'].includes(k))) throw new HttpError(400, 'Invalid action.');
+  if (input.panel !== undefined && (input.kind !== 'text' || input.key !== panelKey || !validPanel(input.panel))) throw new HttpError(400, 'Invalid panel.');
   if (input.epoch !== undefined && (!Number.isSafeInteger(input.epoch) || input.epoch < 0)) throw new HttpError(400, 'Invalid stream generation.');
   if (input.format !== undefined && !['plain', 'thought', 'tool'].includes(input.format)) throw new HttpError(400, 'Invalid text format.');
   if (input.title !== undefined && (typeof input.title !== 'string' || input.title.length > 200)) throw new HttpError(400, 'Invalid title.');
@@ -66,10 +69,13 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
       if (store.received(device.id, a.id, fingerprint)) return;
       if (a.kind === 'text') {
         const message = store.message(device.id, a.key);
-        const result = await telegram.call(message === undefined ? 'sendMessage' : 'editMessageText', {
-          chat_id: device.chat, ...(message === undefined ? {} : { message_id: message }), text: telegramText(a), parse_mode: 'HTML',
-          link_preview_options: { is_disabled: true }, disable_notification: true,
-        }, controller.signal);
+        const { rich, basic } = activityDelivery(a, device.chat, message, a.panel && panelMarkup(a.panel));
+        if (a.panel) basic.data.text = panelText(a.text, a.panel.cards);
+        const first = a.panel ? basic : rich ?? basic;
+        const result = await telegram.call(first.method, first.data, controller.signal).catch(error => {
+          if (a.panel || !rich || !(error instanceof TelegramError) || ![400, 404].includes(error.code)) throw error;
+          return telegram.call(basic.method, basic.data, controller.signal);
+        });
         if (message === undefined) store.setMessage(device.id, a.key, result.message_id);
       } else if (a.kind === 'document') await telegram.call('sendDocument', { chat_id: device.chat, filename: a.filename, base64: a.base64 }, controller.signal);
       else {
@@ -121,7 +127,7 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
     if (callback) {
       if (typeof callback.id !== 'string' || !text.startsWith('/') || Buffer.byteLength(text) > 64 || !Number.isSafeInteger(m.message_id)) return;
       await telegram.call('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-      await commands.enqueue(String(from.id), text, update.update_id, m.message_id);
+      await commands.enqueue(String(from.id), text, update.update_id, text.startsWith('/panel ') ? undefined : m.message_id);
       return;
     }
     const start = pairingInput(text);
@@ -131,12 +137,12 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
       pairAttempts.set(key, attempt);
       if (++attempt.count > 10 || pairAttempts.size > 10000) { await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'Too many code attempts. Wait one minute and try again.' }); return; }
       const paired = store.pair(start.code ?? start.token!, String(m.chat.id), key);
-      await telegram.call('sendMessage', { chat_id: m.chat.id, text: paired ? 'AethraLive paired. Use /pause to mute updates and /continue to resume. Use /revoke to disconnect all your devices.' : 'Pairing expired or already used. Ask your MCP agent for a fresh link or restart pairing on your laptop.' });
+      await telegram.call('sendMessage', { chat_id: m.chat.id, text: paired ? commands.mcpStatus(key) ?? 'AethraLive paired. Use /pause to mute updates and /continue to resume. Use /revoke to disconnect all your devices.' : 'Pairing expired or already used. Ask your MCP agent for a fresh link or restart pairing on your laptop.' });
     } else if (text === '/revoke') {
       store.revokeUser(String(m.from.id));
       await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'All your AethraLive devices have been revoked.' });
     } else if (text === '/start' || text === '/help') {
-      await telegram.call('sendMessage', { chat_id: m.chat.id, text: pairingHelp });
+      await telegram.call('sendMessage', { chat_id: m.chat.id, text: commands.mcpStatus(String(from.id)) ?? pairingHelp });
     } else if (text) await commands.enqueue(String(from.id), text, update.update_id);
   }
   const recentPairs = new Map<string, { count: number; expires: number }>();
@@ -173,7 +179,11 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
         return respond(res, 200, { ok: true });
       }
       const device = store.authenticate(req.headers.authorization?.replace(/^Bearer /, '') ?? '');
-      if (req.method === 'POST' && path === '/commands/poll') return respond(res, 200, await commands.poll(device, await json(req)));
+      if (req.method === 'POST' && path === '/commands/poll') {
+        const body = await json(req);
+        const result = await commands.poll(device, body);
+        return respond(res, 200, body?.panel === true ? { ...result, panel: true, widgets } : result);
+      }
       if (req.method === 'POST' && path === '/commands/result') return respond(res, 200, await commands.result(device, await json(req)));
       if (req.method === 'POST' && path === '/stream') {
         const body = await json(req);
