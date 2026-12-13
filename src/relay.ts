@@ -5,6 +5,7 @@ import { MAX_TEXT, telegramText, escapeHtml, type Action } from './protocol.js';
 import { TelegramError, type TelegramApi } from './telegram.js';
 import { WIDGET_HTML, widgetData, type WidgetStatus } from './widget.js';
 import { pairingInput, pairingHelp } from './pairing.js';
+import { LocalCommands } from './local-commands.js';
 
 async function json(req: IncomingMessage): Promise<any> {
   let size = 0; const chunks: Buffer[] = [];
@@ -110,10 +111,19 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
     }
   }
   const pairAttempts = new Map<string, { count: number; expires: number }>();
+  const commands = new LocalCommands(store, telegram);
   async function update(update: any) {
-    const m = update?.message;
-    if (!m || m.chat?.type !== 'private' || !m.from || m.from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== m.from.id) return;
-    const text = String(m.text ?? '');
+    const callback = update?.callback_query;
+    const m = callback?.message ?? update?.message;
+    const from = callback?.from ?? m?.from;
+    if (!m || m.chat?.type !== 'private' || !from || from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== from.id) return;
+    const text = String(callback ? callback.data : m.text ?? '').trim();
+    if (callback) {
+      if (typeof callback.id !== 'string' || !text.startsWith('/') || Buffer.byteLength(text) > 64 || !Number.isSafeInteger(m.message_id)) return;
+      await telegram.call('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+      await commands.enqueue(String(from.id), text, update.update_id, m.message_id);
+      return;
+    }
     const start = pairingInput(text);
     if (start) {
       for (const [key, value] of pairAttempts) if (value.expires < Date.now()) pairAttempts.delete(key);
@@ -121,13 +131,13 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
       pairAttempts.set(key, attempt);
       if (++attempt.count > 10 || pairAttempts.size > 10000) { await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'Too many code attempts. Wait one minute and try again.' }); return; }
       const paired = store.pair(start.code ?? start.token!, String(m.chat.id), key);
-      await telegram.call('sendMessage', { chat_id: m.chat.id, text: paired ? 'AethraLive paired. Activity will appear here. Use /revoke to disconnect all your devices.' : 'Pairing expired or already used. Generate a new QR code on your laptop.' });
+      await telegram.call('sendMessage', { chat_id: m.chat.id, text: paired ? 'AethraLive paired. Use /pause to mute updates and /continue to resume. Use /revoke to disconnect all your devices.' : 'Pairing expired or already used. Ask your MCP agent for a fresh link or restart pairing on your laptop.' });
     } else if (text === '/revoke') {
       store.revokeUser(String(m.from.id));
       await telegram.call('sendMessage', { chat_id: m.chat.id, text: 'All your AethraLive devices have been revoked.' });
     } else if (text === '/start' || text === '/help') {
       await telegram.call('sendMessage', { chat_id: m.chat.id, text: pairingHelp });
-    }
+    } else if (text) await commands.enqueue(String(from.id), text, update.update_id);
   }
   const recentPairs = new Map<string, { count: number; expires: number }>();
   const server = createServer(async (req, res) => {
@@ -143,12 +153,19 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
         recentPairs.set(address, entry);
         const body = await json(req);
         if (typeof body?.name !== 'string' || !body.name.trim()) throw new HttpError(400, 'Device name required.');
-        const pair = store.createPair(body.name);
+        const pair = store.createPair(body.name, body.mcp === true);
+        if (body.mcp === true) return respond(res, 201, { mcp: true, poll: pair.poll, credential: pair.credential, expires: pair.expires, url: 'https://t.me/' + username + '?start=' + pair.token });
         return respond(res, 201, { ...pair, url: `https://t.me/${username}?start=${pair.token}` });
+      }
+      if (req.method === 'DELETE' && path === '/pairings') {
+        const poll = req.headers.authorization?.replace(/^Bearer /, '');
+        if (!poll) throw new HttpError(401, 'Missing pairing authorization.');
+        store.cancelMcp(poll);
+        return respond(res, 200, { ok: true });
       }
       if (req.method === 'GET' && path === '/pairings/status') {
         const token = req.headers.authorization?.replace(/^Bearer /, '') ?? '';
-        return respond(res, 200, store.poll(token));
+        return respond(res, 200, { ...store.poll(token), dashboard: false });
       }
       if (req.method === 'POST' && path === '/telegram/webhook') {
         if (!webhookSecret || !equal(String(req.headers['x-telegram-bot-api-secret-token'] ?? ''), webhookSecret)) throw new HttpError(401, 'Invalid webhook secret.');
@@ -156,12 +173,14 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
         return respond(res, 200, { ok: true });
       }
       const device = store.authenticate(req.headers.authorization?.replace(/^Bearer /, '') ?? '');
+      if (req.method === 'POST' && path === '/commands/poll') return respond(res, 200, await commands.poll(device, await json(req)));
+      if (req.method === 'POST' && path === '/commands/result') return respond(res, 200, await commands.result(device, await json(req)));
       if (req.method === 'POST' && path === '/stream') {
         const body = await json(req);
         if (!Number.isSafeInteger(body?.epoch) || body.epoch < 0) throw new HttpError(400, 'Invalid stream generation.');
         setEpoch(device, body.epoch); return respond(res, 200, { ok: true });
       }
-      if (req.method === 'GET' && path === '/device') return respond(res, 200, { id: device.id, name: device.name, botUrl: `https://t.me/${username}` });
+      if (req.method === 'GET' && path === '/device') return respond(res, 200, { id: device.id, name: device.name, botUrl: `https://t.me/${username}`, dashboard: false });
       if (req.method === 'DELETE' && path === '/device') { store.revoke(device.id); return respond(res, 200, { ok: true }); }
       if (req.method === 'POST' && path === '/activity') {
         await deliver(device, action(await json(req))); return respond(res, 200, { ok: true });

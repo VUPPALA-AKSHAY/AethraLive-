@@ -14,6 +14,76 @@ import type { TelegramApi } from '../telegram.js';
 
 const cli = fileURLToPath(new URL('../cli.js', import.meta.url));
 
+test('paired Telegram user switches OpenCode to a local ACP agent and runs a discovered skill once', { timeout: 45000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aethralive-acp-'));
+  const store = new Store(join(home, 'relay.sqlite'));
+  const sent: any[] = [];
+  const relay = createRelay(store, { async call(method, data) {
+    sent.push({ method, ...data });
+    return { message_id: sent.length };
+  } }, 'test_bot', undefined, false);
+  const pair = store.createPair('laptop');
+  store.pair(pair.token, '101', '101');
+  const source = createServer((req, res) => {
+    if (req.url?.startsWith('/api/session')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'first', location: { directory: process.cwd() } }], cursor: {} }));
+    } else if (req.url?.startsWith('/api/event')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"type":"server.connected","data":{}}\n\n');
+    } else { res.writeHead(404); res.end(); }
+  });
+  relay.server.listen(0, '127.0.0.1'); source.listen(0, '127.0.0.1');
+  await Promise.all([once(relay.server, 'listening'), once(source, 'listening')]);
+  const url = 'http://127.0.0.1:' + (relay.server.address() as any).port;
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ relay: url, credential: pair.credential, device: 'dev', journal: 'journal' }));
+  // A standalone protocol peer. No installed agent, model, credentials or network required.
+  const peer = `
+    const send = o => console.log(JSON.stringify({jsonrpc:'2.0', ...o}));
+    const update = update => send({method:'session/update',params:{sessionId:'second',update}});
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {method,id,params}=JSON.parse(line);
+      if(method==='initialize') send({id,result:{protocolVersion:1,agentCapabilities:{}}});
+      if(method==='session/new') {
+        send({id,result:{sessionId:'second'}});
+        update({sessionUpdate:'available_commands_update',availableCommands:[{name:'$inspect',description:'Inspect'}]});
+      }
+      if(method==='session/prompt') {
+        update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Echo '+params.prompt[0].text}});
+        send({id,result:{stopReason:'end_turn'}});
+      }
+    });`;
+  const child = spawn(process.execPath, [cli, '--home', home, '--opencode-url', 'http://127.0.0.1:' + (source.address() as any).port], {
+    windowsHide: true, env: { ...process.env, AETHRALIVE_ACP_COMMAND: JSON.stringify([process.execPath, '-e', peer]) },
+  });
+  const message = { from: { id: 101 }, chat: { type: 'private', id: 101 }, message_id: 42 };
+  const send = (id: number, text: string) => relay.update({ update_id: id, message: { ...message, text } });
+  const config = () => JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
+  try {
+    await until(() => sent.some(s => s.method === 'setMyCommands'), 'watcher online');
+    await send(1, '/runtime acp confirm');
+    await until(() => sent.some(s => s.text?.includes('Connected to Custom ACP')), 'agent changed');
+    assert.deepEqual(config().sessions, { opencode: 'first', acp: 'second' });
+    await send(2, '/skills');
+    const pick = () => sent.find(s => s.reply_markup?.inline_keyboard[0][0].text === '$inspect');
+    await until(() => !!pick(), 'native skill button');
+    await relay.update({ update_id: 3, callback_query: { id: 'tap', from: message.from, message, data: pick().reply_markup.inline_keyboard[0][0].callback_data } });
+    await until(() => sent.some(s => s.method === 'editMessageText' && s.message_id === 42), 'tap acknowledged');
+    await send(4, 'Review files'); await send(4, 'Review files');
+    await until(() => sent.some(s => s.text?.includes('Echo $inspect Review files')), 'ACP stream');
+    await send(5, '/runtime opencode confirm');
+    await until(() => config().agent === 'opencode', 'switched back');
+    assert.equal(config().session, 'first');
+    assert.equal(sent.filter(s => s.text?.includes('Echo $inspect Review files')).length, 1);
+    const exited = once(child, 'exit'); await run(['stop', '--home', home]); await exited;
+  } finally {
+    if (child.exitCode === null) { child.kill(); await once(child, 'exit').catch(() => {}); }
+    source.closeAllConnections(); relay.server.closeAllConnections();
+    source.close(); relay.server.close(); store.close();
+    if (resolve(home).startsWith(resolve(tmpdir()) + sep)) rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('revocation re-pairs by typed code and resumes the saved session without a picker', { timeout: 30_000 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'aethralive-resume-')), home = join(directory, 'home'); mkdirSync(home);
   const store = new Store(join(directory, 'relay.sqlite'));
@@ -144,7 +214,9 @@ test('CLI pairs, streams through the SDK and relay, continues long text, attache
     assert.equal([...messages.values()].join(''), 'hello world' + suffix);
     const attachment = calls.find(c => c.method === 'sendDocument')!;
     assert.equal(Buffer.from(attachment.data.base64, 'base64').toString(), tool.content[0].text);
-    assert.ok(calls.every(c => c.data.chat_id === '101' || c.data.chat_id === 101));
+    assert.ok(calls.every(c => c.method === 'setMyCommands'
+      ? c.data.scope.type === 'chat' && c.data.scope.chat_id === '101'
+      : c.data.chat_id === '101' || c.data.chat_id === 101));
     assert.equal(JSON.parse(await run(['status', '--home', home])).running, true);
     assert.match(await run(['connect', '--home', home]), /Already connected to Telegram/);
     assert.equal(JSON.parse(await run(['status', '--home', home])).running, true, 'connect must not replace or stop the running watcher');

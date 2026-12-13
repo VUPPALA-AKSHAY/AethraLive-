@@ -1,3 +1,4 @@
+export const MCP_LEASE_MS = 120_000;
 // Twelve random base32 characters (60 bits); visually ambiguous characters omitted.
 const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 export function pairingCode(bytes: Uint8Array): string {
@@ -15,4 +16,4 @@ export function pairingInput(text: string): { token?: string; code?: string } | 
   if (code) return { code };
   if (/^[A-Za-z0-9_-]{43}$/.test(value)) return { token: value };
 }
-export const pairingHelp = 'Open OpenCode, then run on your laptop:\nnpx aethralive\nSend the AL- code printed there directly into this chat, or scan the QR and tap Start. Keep the terminal running. Never share your pairing code.';
+export const pairingHelp = 'With the AethraLive MCP server, ask your agent to set up Telegram and open the private link. Or run on your laptop:\nnpx aethralive --agent codex\nChoose codex, claude, antigravity or opencode. Send the AL- code printed there directly into this chat, or scan the QR and tap Start. Keep the terminal running. Never share your pairing code.';

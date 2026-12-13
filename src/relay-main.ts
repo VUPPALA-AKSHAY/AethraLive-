@@ -28,7 +28,7 @@ async function main() {
     while (!abort.signal.aborted) {
       try {
         const offset = Number(store.setting('telegram-offset') ?? 0);
-        const updates = await telegram.call('getUpdates', { offset, timeout: 25, allowed_updates: ['message'] });
+        const updates = await telegram.call('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] });
         for (const update of updates) {
           if (abort.signal.aborted) break;
           await relay.update(update);

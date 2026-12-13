@@ -13,6 +13,9 @@ data/
 run-logs/
 session-*.md
 
-# Keep project notes local; only README.md is published
+# Keep working notes local; ship the README and the release/implementation docs
 *.md
 !/README.md
+!/AethraLive-Agent-Adaptability.md
+!/np.md
+!/livefeature.md

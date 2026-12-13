@@ -1,0 +1,97 @@
+import { commandMenu, inlineKeyboard, replyMarkup, validPresence, type ControlId } from './catalog.js';
+import { HttpError, secret, type Device, type Store } from './store.js';
+import type { TelegramApi } from './telegram.js';
+
+type Online = Device & { agent: string; controls: boolean; features: ControlId[]; seen: number };
+type Job = { id: string; device: string; agent: string; created: number; text?: string; message?: number };
+
+/** Local polling/webhook relay. Keep prompt bodies in memory only. A claimed
+ * job retains just its return address until the watcher posts a result. */
+export class LocalCommands {
+  private online = new Map<string, Online>();
+  private jobs = new Map<string, Job>();
+  private menus = new Map<string, string>();
+  constructor(private store: Store, private telegram: TelegramApi) {}
+  private devices(user: string) {
+    const now = Date.now();
+    for (const [id, d] of this.online) if (now - d.seen > 20000) this.online.delete(id);
+    for (const [id, job] of this.jobs) if (now - job.created > 600000) this.jobs.delete(id);
+    return [...this.online.values()].filter(d => d.user === user && d.chat === user &&
+      this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND revoked=0').get(d.id));
+  }
+  private selected(user: string, devices: Online[]) {
+    const id = this.store.setting('device:' + user);
+    const valid = id && this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND revoked=0 AND (leaseUntil IS NULL OR leaseUntil>?)').get(id, Date.now());
+    return valid ? devices.find(d => d.id === id) : devices.length === 1 ? devices[0] : undefined;
+  }
+  private async syncMenu(user: string, devices: Online[]) {
+    const features = this.selected(user, devices)?.features ?? [];
+    const key = features.join();
+    if (this.menus.get(user) === key) return;
+    this.menus.set(user, key);
+    try {
+      await this.telegram.call('setMyCommands', { scope: { type: 'chat', chat_id: user }, commands: commandMenu(features, false) });
+    } catch { this.menus.delete(user); }
+  }
+  async enqueue(user: string, text: string, updateId: unknown, message?: number) {
+    if (typeof updateId !== 'number' || !Number.isSafeInteger(updateId) || !text || text.length > 4000) return;
+    const devices = this.devices(user);
+    const send = (text: string) => this.telegram.call('sendMessage', { chat_id: user, text });
+    if (text === '/devices') {
+      await send(devices.map(d => d.name + ' · ' + d.agent + '\n/use ' + d.id).join('\n') || 'No active devices.');
+      return;
+    }
+    if (text.startsWith('/use ')) {
+      const device = devices.find(d => d.id === text.slice(5).trim());
+      if (!device) { await send('Choose an active laptop with /devices.'); return; }
+      this.store.setSetting('device:' + user, device.id);
+      await this.syncMenu(user, devices);
+      await send('Selected ' + device.name + ' · ' + device.agent);
+      return;
+    }
+    const d = this.selected(user, devices);
+    if (!d) { await send(devices.length ? 'Choose a laptop with /devices.' : 'Start the watcher on your paired laptop.'); return; }
+    if (text.startsWith('/') && !d.controls) { await send('This watcher does not support commands.'); return; }
+    if ([...this.jobs.values()].filter(job => job.device === d.id && job.text).length >= 10) { await send('Queue full. Try again later.'); return; }
+    // Record the update before returning so Telegram retries cannot run a task twice.
+    const saved = this.store.db.prepare('INSERT OR IGNORE INTO receipts(device,operation,fingerprint) VALUES(?,?,?)')
+      .run('telegram:' + user, String(updateId), 'received');
+    if (!saved.changes) return;
+    const id = secret();
+    this.jobs.set(id, { id, device: d.id, agent: d.agent, created: Date.now(), text, message });
+  }
+  async poll(device: Device, body: unknown) {
+    if (!validPresence(body)) throw new HttpError(400, 'Invalid agent or session.');
+    if (body.epoch !== undefined && body.epoch < (this.store.epoch(device.id) ?? 0)) return {};
+    this.store.renewLease(device.id);
+    const features = (body.features ?? []).filter(id => id !== 'screen');
+    this.online.set(device.id, { ...device, agent: body.agent, controls: !!body.controls, features, seen: Date.now() });
+    const devices = this.devices(device.user);
+    if (body.features) void this.syncMenu(device.user, devices);
+    if (body.heartbeatOnly) return {};
+    const job = [...this.jobs.values()].find(job => job.device === device.id && job.text);
+    if (!job) return {};
+    if (job.agent !== body.agent) {
+      this.jobs.delete(job.id);
+      await this.telegram.call('sendMessage', { chat_id: device.chat, text: 'Agent changed. Check /status and resend the skipped task.' });
+      return {};
+    }
+    const text = job.text;
+    delete job.text;
+    return { id: job.id, text, user: device.user };
+  }
+  async result(device: Device, body: any) {
+    const job = this.jobs.get(body?.id);
+    if (!job || job.device !== device.id || job.text !== undefined) throw new HttpError(404, 'Unknown command.');
+    const buttons = inlineKeyboard(body.buttons);
+    if (buttons === null || typeof body.ok !== 'boolean' || (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > 4600))) throw new HttpError(400, 'Invalid command result.');
+    this.jobs.delete(job.id);
+    if (!body.ok || body.text) {
+      const payload = { chat_id: device.chat, text: body.text || 'Task failed. Check /status.',
+        ...(body.format === 'html' ? { parse_mode: 'HTML' } : {}), reply_markup: replyMarkup(buttons) };
+      if (job.message === undefined) await this.telegram.call('sendMessage', payload);
+      else await this.telegram.call('editMessageText', { ...payload, message_id: job.message });
+    }
+    return { ok: true };
+  }
+}

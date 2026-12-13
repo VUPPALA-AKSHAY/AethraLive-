@@ -5,7 +5,85 @@ import { createHmac } from "node:crypto";
 import schema from "./schema";
 import { internal } from "./_generated/api";
 
+const makeInitData = (token: string, userId: number, authDate = Math.floor(Date.now() / 1000)) => {
+  const params = new URLSearchParams({ auth_date: String(authDate), query_id: "AAA", user: JSON.stringify({ id: userId, first_name: "T" }) });
+  const check = [...params.entries()].sort().map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(token).digest();
+  const hash = createHmac("sha256", secret).update(check).digest("hex");
+  return `${params}&hash=${hash}`;
+};
+
 const modules = import.meta.glob("./**/*.ts");
+
+test('MCP links cancel atomically and only live MCP devices can extend their leases', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  process.env.TELEGRAM_BOT_USERNAME = 'test_bot';
+  const create = async () => (await t.fetch('/pairings', {
+    method: 'POST', body: JSON.stringify({ name: 'MCP', mcp: true }),
+  })).json();
+  const pending = await create();
+  expect(pending.mcp).toBe(true);
+  expect(pending.code).toBeUndefined();
+  expect(pending.url).toMatch(/^https:\/\/t.me\/test_bot\?start=/);
+  expect((await t.fetch('/pairings', {
+    method: 'DELETE', headers: { authorization: 'Bearer ' + pending.poll },
+  })).status).toBe(200);
+  expect((await t.fetch('/pairings/status', {
+    headers: { authorization: 'Bearer ' + pending.poll },
+  })).status).toBe(410);
+  const pair = { name: 'MCP', tokenHash: 'm', pollHash: 'p', credentialHash: 'secret', mcp: true, now, expires: now + 600000 };
+  await t.mutation(internal.state.limitedPair, pair);
+  expect(await t.mutation(internal.state.consumePairUpdate, {
+    tokenHash: 'm', chat: '1', user: '1', now, updateId: 1,
+  })).toBe('paired');
+  const poll = (elapsed: number) => t.mutation(internal.state.takeCommand, {
+    credentialHash: 'secret', agent: 'codex', session: 'S', heartbeatOnly: true, now: now + elapsed,
+  });
+  expect((await poll(100000)).authorized).toBe(true);
+  expect((await poll(180000)).authorized).toBe(true);
+  expect((await poll(310000)).authorized).toBe(false);
+  await t.mutation(internal.state.cancelMcp, { pollHash: 'p' });
+  expect(await t.query(internal.state.device, { credentialHash: 'secret' })).toBeNull();
+});
+
+test('private menus and delivery follow the selected runtime and reject stale work', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  process.env.TELEGRAM_BOT_TOKEN = 'test-token';
+  const sent: any[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: any) => {
+    sent.push({ url, ...JSON.parse(init.body) });
+    return new Response(JSON.stringify({ ok: true }));
+  });
+  const cred = 'a'.repeat(43);
+  const credentialHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cred))).toString('hex');
+  await t.mutation(internal.state.createPair, { tokenHash: 't', pollHash: 'p', credentialHash, name: 'Laptop', expires: now + 10000 });
+  await t.mutation(internal.state.consumePair, { tokenHash: 't', chat: '1', user: '1', now });
+  const poll = (agent: string, features = ['skills', 'commands'], heartbeatOnly = false) =>
+    t.fetch('/commands/poll', { method: 'POST', headers: { authorization: 'Bearer ' + cred }, body: JSON.stringify({ agent, session: 's', controls: true, features, heartbeatOnly }) });
+  const queue = (updateId: number, text: string) => t.mutation(internal.state.telegramCommand, { updateId, text, user: '1', chat: '1', now: Date.now() });
+  expect((await poll('unknown')).status).toBe(400);
+  expect((await poll('jsonl')).status).toBe(400);
+  expect((await poll('codex', ['exec'])).status).toBe(400);
+  let id = 0;
+  for (const agent of ['opencode', 'codex', 'claude', 'antigravity', 'acp']) {
+    expect((await poll(agent)).status).toBe(200);
+    expect(sent.at(-1).scope).toEqual({ type: 'chat', chat_id: '1' });
+    expect(sent.at(-1).commands.map((c: any) => c.command)).toContain('skills');
+    for (const text of ['/skills', 'Review this']) {
+      await queue(++id, text);
+      await poll(agent, undefined, true);
+      expect(await (await poll(agent)).json()).toMatchObject({ text, user: '1' });
+    }
+  }
+  expect(sent.filter(c => c.url.endsWith('/setMyCommands'))).toHaveLength(5);
+  await queue(++id, 'Private task');
+  expect(await (await poll('claude', ['commands'])).json()).toEqual({});
+  expect(sent.at(-1).text).toContain('skipped');
+  expect(JSON.stringify(sent)).not.toContain('Private task');
+  const state: any = await (await t.fetch('/app/state', { headers: { 'x-init-data': makeInitData('test-token', 1) } })).json();
+  expect(state.buttons.map((b: any) => b.data)).toEqual(['/commands']);
+  expect(state.agent).toBe('claude');
+});
 
 test('typed code pairing, repeated Start, revoke and fresh pairing preserve user isolation', async () => {
   const t = convexTest(schema, modules);
@@ -294,13 +372,6 @@ describe("relay pairing state", () => {
 
 describe("agent live view", () => {
   // Produces initData exactly the way a Telegram client signs it.
-  const makeInitData = (token: string, userId: number, authDate = Math.floor(Date.now() / 1000)) => {
-    const params = new URLSearchParams({ auth_date: String(authDate), query_id: "AAA", user: JSON.stringify({ id: userId, first_name: "T" }) });
-    const check = [...params.entries()].sort().map(([k, v]) => `${k}=${v}`).join("\n");
-    const secret = createHmac("sha256", "WebAppData").update(token).digest();
-    const hash = createHmac("sha256", secret).update(check).digest("hex");
-    return `${params}&hash=${hash}`;
-  };
   const fakeJpeg = (size = 900) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(size, 7), Buffer.from([0xff, 0xd9])]);
   const sha256 = async (value: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))), b => b.toString(16).padStart(2, "0")).join("");
 

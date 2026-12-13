@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { pairingCode, normalizeCode } from './pairing.js';
+import { MCP_LEASE_MS, pairingCode, normalizeCode } from './pairing.js';
 
 export const secret = () => randomBytes(32).toString('base64url');
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -22,15 +22,17 @@ export class Store {
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
       CREATE TABLE IF NOT EXISTS streams(device TEXT PRIMARY KEY, epoch INTEGER);`);
     if (!(this.db.prepare('PRAGMA table_info(pairings)').all() as any[]).some(c => c.name === 'code')) this.db.exec('ALTER TABLE pairings ADD COLUMN code TEXT');
+    if (!(this.db.prepare('PRAGMA table_info(pairings)').all() as any[]).some(c => c.name === 'mcp')) this.db.exec('ALTER TABLE pairings ADD COLUMN mcp INTEGER DEFAULT 0');
+    if (!(this.db.prepare('PRAGMA table_info(devices)').all() as any[]).some(c => c.name === 'leaseUntil')) this.db.exec('ALTER TABLE devices ADD COLUMN leaseUntil INTEGER');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS pairings_code ON pairings(code)');
   }
-  createPair(name: string) {
+  createPair(name: string, mcp = false) {
     this.db.prepare('DELETE FROM pairings WHERE expires < ?').run(Date.now());
     const token = secret(), poll = secret(), credential = secret();
     const code = pairingCode(randomBytes(12));
     const expires = Date.now() + 10 * 60_000;
-    this.db.prepare('INSERT INTO pairings(token,poll,credential,name,expires,code) VALUES(?,?,?,?,?,?)')
-      .run(hash(token), hash(poll), hash(credential), name.slice(0, 100), expires, hash(normalizeCode(code)!));
+    this.db.prepare('INSERT INTO pairings(token,poll,credential,name,expires,code,mcp) VALUES(?,?,?,?,?,?,?)')
+      .run(hash(token), hash(poll), hash(credential), name.slice(0, 100), expires, hash(normalizeCode(code)!), Number(mcp));
     return { token, code, poll, credential, expires };
   }
   pair(token: string, chat: string, user: string): boolean {
@@ -41,10 +43,19 @@ export class Store {
       const row = this.db.prepare(code ? 'SELECT * FROM pairings WHERE code=?' : 'SELECT * FROM pairings WHERE token=?').get(hash(code ?? token)) as any;
       if (!row || row.device || row.expires < Date.now()) { this.db.exec('ROLLBACK'); return false; }
       const id = secret();
-      this.db.prepare('INSERT INTO devices(id,credential,chat,user,name) VALUES(?,?,?,?,?)').run(id, row.credential, chat, user, row.name);
+      this.db.prepare('INSERT INTO devices(id,credential,chat,user,name,leaseUntil) VALUES(?,?,?,?,?,?)').run(id, row.credential, chat, user, row.name, row.mcp ? Date.now() + MCP_LEASE_MS : null);
+      if (row.mcp) this.setSetting('device:' + user, id);
       this.db.prepare('UPDATE pairings SET device=? WHERE token=?').run(id, row.token);
       this.db.exec('COMMIT'); return true;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  cancelMcp(poll: string) {
+    const pair = this.db.prepare('DELETE FROM pairings WHERE poll=? AND mcp=1 RETURNING device').get(hash(poll));
+    if (pair?.device) this.revoke(String(pair.device));
+  }
+  renewLease(id: string) {
+    const now = Date.now();
+    this.db.prepare('UPDATE devices SET leaseUntil=? WHERE id=? AND revoked=0 AND leaseUntil>?').run(now + MCP_LEASE_MS, id, now);
   }
   poll(poll: string) {
     const row = this.db.prepare('SELECT device,expires FROM pairings WHERE poll=?').get(hash(poll)) as any;
@@ -53,7 +64,7 @@ export class Store {
     return { paired: Boolean(row.device), device: row.device ?? undefined };
   }
   authenticate(credential: string): Device {
-    const row = this.db.prepare('SELECT id,chat,user,name,revoked FROM devices WHERE credential=?').get(hash(credential)) as Device | undefined;
+    const row = this.db.prepare('SELECT id,chat,user,name,revoked FROM devices WHERE credential=? AND (leaseUntil IS NULL OR leaseUntil>?)').get(hash(credential), Date.now()) as Device | undefined;
     if (!row || row.revoked) throw new HttpError(401, 'Device is unpaired or revoked.');
     return row;
   }

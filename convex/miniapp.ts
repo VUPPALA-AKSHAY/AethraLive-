@@ -9,10 +9,17 @@ const app=window.Telegram?.WebApp;app?.ready();app?.expand();const status=docume
 const initData=app?.initData||'';
 const authHeaders=initData?{'x-init-data':initData}:{};
 function send(text){if(!app || app.platform==='unknown'){status.textContent='Open this panel using the Dashboard keyboard button in AethraLiveBot.';return}try{app.sendData(JSON.stringify({text}));}catch{status.textContent='Could not send. Reopen the dashboard from the bot keyboard.'}}
-const items=[['Devices','/devices'],['Sessions','/sessions'],['Models','/models'],['Agents','/agents'],['Permissions','/permissions'],['Questions','/questions'],['Changes','/diff'],['Status','/status'],['Project commands','/commands'],['Ghost Mode','/ghost status'],['Screen stream','/screen status'],['Open Live','/live']];for(const [label,command] of items){const b=document.createElement('button');b.textContent=label;b.onclick=()=>send(command);document.getElementById('controls').append(b)}document.getElementById('task').onsubmit=e=>{e.preventDefault();const value=document.getElementById('prompt').value.trim();if(value)send(value)};
+function showControls(buttons=[]){
+  const root=document.getElementById('controls');
+  const items=[{text:'Devices',data:'/devices'},{text:'Menu',data:'/menu'},...buttons];
+  if(buttons.some(item=>item.data==='/live'))items.push({text:'End Live',data:'/live off'});
+  root.replaceChildren(...items.map(({text,data})=>{const b=document.createElement('button');b.textContent=text;b.onclick=()=>send(data);return b}));
+}
+showControls();
+document.getElementById('task').onsubmit=e=>{e.preventDefault();const value=document.getElementById('prompt').value.trim();if(value)send(value)};
 // --- laptop status chip -----------------------------------------------------
 const chip=document.getElementById('chip'),chiptext=document.getElementById('chiptext');
-async function refreshState(){try{const r=await fetch('/app/state',{headers:authHeaders,cache:'no-store'});if(r.status===401){chiptext.textContent='Open from the bot chat';chip.classList.remove('on');return}const s=await r.json();if(!s.paired){chiptext.textContent='No paired laptop';chip.classList.remove('on');return}const online=s.age!==undefined&&s.age<20000;chip.classList.toggle('on',online);chiptext.textContent=(s.name||'Laptop')+' · '+(s.agent||'agent')+(online?' · online':' · offline')}catch{chiptext.textContent='Laptop status unavailable'}chip.classList.remove('on')}refreshState();setInterval(refreshState,15000);
+async function refreshState(){try{const r=await fetch('/app/state',{headers:authHeaders,cache:'no-store'});if(r.status===401){showControls();chiptext.textContent='Open from the bot chat';chip.classList.remove('on');return}const s=await r.json();if(!s.paired){showControls();chiptext.textContent='No paired laptop';chip.classList.remove('on');return}const online=s.age!==undefined&&s.age<20000;showControls(online?s.buttons:[]);chip.classList.toggle('on',online);chiptext.textContent=(s.name||'Laptop')+' · '+(s.agent||'agent')+(online?' · online':' · offline')}catch{showControls();chiptext.textContent='Laptop status unavailable';chip.classList.remove('on')}}refreshState();setInterval(refreshState,15000);
 // --- agent live view --------------------------------------------------------
 const frame=document.getElementById('frame'),placeholder=document.getElementById('placeholder'),livefps=document.getElementById('livefps'),liveres=document.getElementById('liveres'),livestatus=document.getElementById('livestatus');
 let seq=-1,polling=false,pollTimer=null,misses=0,frames=0,lastFrame=0,objectUrl=null;

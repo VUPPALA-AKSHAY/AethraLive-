@@ -1,6 +1,9 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
-import { pairingHelp } from "../src/pairing";
+import { MCP_LEASE_MS, pairingHelp } from "../src/pairing";
+
+const active = (device: { revoked: boolean; leaseUntil?: number }, now = Date.now()) =>
+  !device.revoked && (device.leaseUntil === undefined || device.leaseUntil > now);
 
 // CLI administrator-only migration. Device credentials stay hashed.
 export const importDevice = internalMutation({
@@ -28,9 +31,21 @@ export const consumePair = internalMutation({
   handler: async (ctx, args) => {
     const pair = await ctx.db.query("pairings").withIndex("by_token", q => q.eq("tokenHash", args.tokenHash)).unique();
     if (!pair || pair.device || pair.expires < args.now) return false;
-    const device = await ctx.db.insert("devices", { credentialHash: pair.credentialHash, chat: args.chat, user: args.user, name: pair.name, revoked: false });
+    const device = await ctx.db.insert("devices", { credentialHash: pair.credentialHash, chat: args.chat, user: args.user, name: pair.name, revoked: false, ...(pair.mcp ? { leaseUntil: args.now + MCP_LEASE_MS } : {}) });
     await ctx.db.patch(pair._id, { device });
     return true;
+  },
+});
+
+// Serialize disconnect with the Telegram Start webhook, including before the
+// watcher learns the device ID. Permanent CLI pairings are separate.
+export const cancelMcp = internalMutation({
+  args: { pollHash: v.string() },
+  handler: async (ctx, { pollHash }) => {
+    const pair = await ctx.db.query("pairings").withIndex("by_poll", q => q.eq("pollHash", pollHash)).unique();
+    if (!pair?.mcp) return;
+    if (pair.device) await ctx.db.patch(pair.device, { revoked: true });
+    await ctx.db.delete(pair._id);
   },
 });
 
@@ -39,7 +54,7 @@ export const pairStatus = internalQuery({
   handler: async (ctx, args) => {
     const pair = await ctx.db.query("pairings").withIndex("by_poll", q => q.eq("pollHash", args.pollHash)).unique();
     if (!pair || pair.expires < args.now) return null;
-    if (pair.device) { const device = await ctx.db.get(pair.device); if (!device || device.revoked) return null; }
+    if (pair.device) { const device = await ctx.db.get(pair.device); if (!device || !active(device)) return null; }
     return { paired: !!pair.device, ...(pair.device ? { device: pair.device } : {}) };
   },
 });
@@ -48,7 +63,7 @@ export const device = internalQuery({
   args: { credentialHash: v.string() },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
-    return device && !device.revoked ? device : null;
+    return device && active(device) ? device : null;
   },
 });
 
@@ -82,9 +97,9 @@ export const consumePairUpdate = internalMutation({
     if (!pair || pair.expires < args.now) return "invalid" as const;
     if (pair.device) {
       const device = await ctx.db.get(pair.device);
-      return device && !device.revoked && device.user === args.user && device.chat === args.chat ? "already" as const : "invalid" as const;
+      return device && active(device) && device.user === args.user && device.chat === args.chat ? "already" as const : "invalid" as const;
     }
-    const device = await ctx.db.insert("devices", { credentialHash: pair.credentialHash, chat: args.chat, user: args.user, name: pair.name, revoked: false });
+    const device = await ctx.db.insert("devices", { credentialHash: pair.credentialHash, chat: args.chat, user: args.user, name: pair.name, revoked: false, ...(pair.mcp ? { leaseUntil: args.now + MCP_LEASE_MS } : {}) });
     await ctx.db.patch(pair._id, { device });
     const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
     if (selection) await ctx.db.patch(selection._id, { device });
@@ -108,14 +123,14 @@ export const setEpoch = internalMutation({
   args: { id: v.id("devices"), epoch: v.number() },
   handler: async (ctx, args) => {
     const device = await ctx.db.get(args.id);
-    if (!device || device.revoked) return "revoked";
+    if (!device || !active(device)) return "revoked";
     if (args.epoch < (device.epoch ?? 0)) return "stale";
     await ctx.db.patch(args.id, { epoch: args.epoch }); return "ok";
   },
 });
 
 export const limitedPair = internalMutation({
-  args: { tokenHash: v.string(), codeHash: v.optional(v.string()), pollHash: v.string(), credentialHash: v.string(), name: v.string(), expires: v.number(), now: v.number() },
+  args: { mcp: v.optional(v.boolean()), tokenHash: v.string(), codeHash: v.optional(v.string()), pollHash: v.string(), credentialHash: v.string(), name: v.string(), expires: v.number(), now: v.number() },
   handler: async (ctx, args) => {
     const limit = await ctx.db.query("limits").withIndex("by_key", q => q.eq("key", "pairings")).unique();
     if (limit && args.now - limit.start < 60000 && limit.count >= 100) return false;
@@ -132,7 +147,7 @@ export const claim = internalMutation({
   args: { id: v.id("devices"), epoch: v.number(), operation: v.string(), fingerprint: v.string(), owner: v.string(), now: v.number(), key: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const device = await ctx.db.get(args.id);
-    if (!device || device.revoked) return { status: "revoked" as const };
+    if (!device || !active(device)) return { status: "revoked" as const };
     if (device.epoch !== undefined && device.epoch !== args.epoch) return { status: "stale" as const };
     const receipt = await ctx.db.query("receipts").withIndex("by_operation", q => q.eq("device", args.id).eq("operation", args.operation)).unique();
     if (receipt) return { status: receipt.fingerprint === args.fingerprint ? "done" as const : "conflict" as const };
@@ -171,10 +186,10 @@ export const telegramCommand = internalMutation({
     const previous = await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique();
     if (previous) return null;
     await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
-    const paired = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => !d.revoked && d.chat === args.chat);
+    const paired = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => active(d, args.now) && d.chat === args.chat);
     const devices = paired.filter(d => (d.lastSeen ?? 0) >= args.now - 20000 && d.session);
-    const offline = paired.length ? 'Your Telegram is paired, but the laptop watcher is offline or still connecting. Open OpenCode and run npx aethralive on that laptop. No new QR is needed. Wait for "Streaming" in the terminal, then send your task.' : 'No active connection. ' + pairingHelp;
-    if (args.text === '/start' || args.text === '/help') return devices.length ? 'Connected. Send a task to continue your session, or use /menu for controls and /sessions to change chats. Use /devices if you have multiple laptops.' : offline;
+    const offline = paired.length ? 'Your Telegram is paired, but the laptop watcher is offline or still connecting. Run npx aethralive on that laptop. No new QR is needed. Wait for "Streaming" in the terminal, then send your task.' : 'No active connection. ' + pairingHelp;
+    if (args.text === '/start' || args.text === '/help') return devices.length ? 'Connected. Send a task to continue your session, or use /menu for controls and /sessions to change chats. Use /pause to mute updates and /continue to resume. Use /devices if you have multiple laptops.' : offline;
     if (args.text === "/devices") return devices.length ? "Active devices:\n" + devices.map(d => `${d.name} · ${d.agent}\n/use ${d._id}`).join("\n") : offline;
     if (args.text.startsWith("/use ")) {
       const target = devices.find(d => d._id === args.text.slice(5).trim());
@@ -191,7 +206,7 @@ export const telegramCommand = internalMutation({
       if (device.controls !== true) return `${device.name} is running an older aethralive without remote commands. On the laptop run: npm install -g aethralive@latest, then start it again.`;
       const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
       if (pending.length >= 10) return "The device task queue is full. Try again later.";
-      await ctx.db.insert("commands", { device: device._id, session: device.session, text: args.text, created: args.now, delivered: false, ...(args.sourceMessage === undefined ? {} : { sourceMessage: args.sourceMessage }) });
+      await ctx.db.insert("commands", { device: device._id, agent: device.agent, session: device.session, text: args.text, created: args.now, delivered: false, ...(args.sourceMessage === undefined ? {} : { sourceMessage: args.sourceMessage }) });
       return `Command queued for ${device.name}.`;
     }
     if (!args.text.trim() || args.text.length > 4000) return "Task must contain 1–4000 characters.";
@@ -200,7 +215,7 @@ export const telegramCommand = internalMutation({
     if (!device || !device.session) return devices.length ? "Select an active device with /devices before sending a task." : offline;
     const pending = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).take(10);
     if (pending.length >= 10) return "The device task queue is full. Try again later.";
-    await ctx.db.insert("commands", { device: device._id, session: device.session, text: args.text, created: args.now, delivered: false });
+    await ctx.db.insert("commands", { device: device._id, agent: device.agent, session: device.session, text: args.text, created: args.now, delivered: false });
     return `Task queued for ${device.name} (${device.agent}).`;
   },
 });
@@ -208,20 +223,29 @@ export const telegramCommand = internalMutation({
 // Marking a task delivered before returning it avoids executing it twice after
 // reconnect, at the cost of possible loss if the client crashes afterward.
 export const takeCommand = internalMutation({
-  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()), heartbeatOnly: v.optional(v.boolean()) },
+  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()), heartbeatOnly: v.optional(v.boolean()), features: v.optional(v.array(v.string())), epoch: v.optional(v.number()) },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
-    if (!device || device.revoked) return { authorized: false as const };
-    await ctx.db.patch(device._id, { lastSeen: args.now, agent: args.agent, session: args.session, ...(args.controls === undefined ? {} : { controls: args.controls }) });
-    if (args.heartbeatOnly) return { authorized: true as const };
+    if (!device || !active(device, args.now)) return { authorized: false as const };
+    if (args.epoch !== undefined && device.epoch !== undefined && args.epoch < device.epoch) return { authorized: true as const };
+    const changed = args.features && (device.agent !== args.agent || device.features?.join() !== args.features.join());
+    await ctx.db.patch(device._id, { lastSeen: args.now, ...(device.leaseUntil !== undefined ? { leaseUntil: args.now + MCP_LEASE_MS } : {}), agent: args.agent, session: args.session, features: args.features, ...(args.controls === undefined ? {} : { controls: args.controls }) });
+    const presence = { authorized: true as const, ...(changed ? { menuUser: device.user } : {}) };
+    if (args.heartbeatOnly) return presence;
     const command = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).first();
-    if (!command) return { authorized: true as const };
+    if (!command) return presence;
     // A prompt typed while /new or /sessions switches the chat must follow the
     // device's current session. Deleting it on a session mismatch loses the task
     // silently, which is exactly what users see when they type during a switch.
-    if (command.created < args.now - 600000) { await ctx.db.delete(command._id); return { authorized: true as const }; }
+    if (command.created < args.now - 600000) { await ctx.db.delete(command._id); return presence; }
+    // Pre-upgrade queue entries were exclusively for OpenCode. Never replay
+    // a prompt or approval into a different agent after switching runtimes.
+    if ((command.agent ?? 'opencode') !== args.agent) {
+      await ctx.db.delete(command._id);
+      return { ...presence, skipped: device.chat };
+    }
     await ctx.db.patch(command._id, { delivered: true, session: args.session });
-    return { authorized: true as const, text: command.text, id: command._id, user: device.user };
+    return { ...presence, text: command.text, id: command._id, user: device.user };
   },
 });
 
@@ -229,7 +253,7 @@ export const finishCommand = internalMutation({
   args: { credentialHash: v.string(), command: v.id("commands"), text: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
-    if (!device || device.revoked) return null;
+    if (!device || !active(device)) return null;
     const command = await ctx.db.get(args.command);
     if (!command || command.device !== device._id || !command.delivered) return null;
     await ctx.db.delete(command._id);
@@ -259,7 +283,7 @@ export const screenFrame = internalQuery({
 export const viewerDevice = internalQuery({
   args: { user: v.string() },
   handler: async (ctx, args) => {
-    const owned = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => !d.revoked);
+    const owned = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => active(d));
     if (!owned.length) return null;
     const selection = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
     const selected = selection && owned.some(d => d._id === selection.device) ? owned.find(d => d._id === selection.device) : undefined;

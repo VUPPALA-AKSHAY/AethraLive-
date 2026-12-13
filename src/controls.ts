@@ -1,21 +1,22 @@
 import type { OpenCode } from '@opencode/client';
 import { randomBytes } from 'node:crypto';
+import { controlButtons, sharedControls, type ControlId } from './catalog.js';
 
 export type ControlButton = { text: string; data: string };
 export type ControlResult = { text: string; session?: string; buttons?: ControlButton[][] };
 type Client = Pick<ReturnType<typeof OpenCode.make>, 'session'> & Partial<ReturnType<typeof OpenCode.make>>;
 const PAGE_SIZE = 8;
-const menuButtons: ControlButton[][] = [
-  [{ text: 'Skills', data: '/skills' }, { text: 'MCP servers', data: '/mcps' }],
-  [{ text: 'Display settings', data: '/settings' }, { text: 'Plugins', data: '/plugins' }],
-  [{ text: '🗂 Sessions', data: '/sessions' }, { text: '🤖 Agents', data: '/agents' }],
-  [{ text: '🧠 Models', data: '/models' }, { text: '⌘ Commands', data: '/commands' }],
-  [{ text: '✨ New chat', data: '/confirm new' }, { text: '🧹 Compact', data: '/confirm compact' }],
-  [{ text: '🧾 Diff', data: '/diff' }, { text: '🔐 Permissions', data: '/permissions' }],
-  [{ text: '📝 Questions', data: '/questions' }, { text: '📊 Status', data: '/status' }],
-  [{ text: '👻 Ghost Mode', data: '/ghost' }, { text: '⏹ Stop', data: '/confirm stop' }],
-  [{ text: 'Open Live', data: '/live' }, { text: '🖥 Screen stream', data: '/screen status' }],
-];
+export function openCodeFeatures(client: Client): ControlId[] {
+  const ids: ControlId[] = ['sessions', 'new', 'fork', 'commands', 'status', 'stop', 'compact', 'diff', 'history', 'copy'];
+  if (client.agent) ids.push('agents');
+  if (client.model) ids.push('models');
+  if (client.skill) ids.push('skills');
+  if (client.plugin) ids.push('plugins');
+  if (client.mcp) ids.push('mcps');
+  if (client.permission) ids.push('permissions');
+  if (client.session.form) ids.push('questions');
+  return [...ids, ...sharedControls];
+}
 
 /** Uses documented OpenCode APIs only; Telegram input is never shell-evaluated. */
 export function openCodeControls(client: Client) {
@@ -139,7 +140,7 @@ export function openCodeControls(client: Client) {
         '• <b>Diff / Permissions</b> — review the work',
         '• <b>Ghost Mode</b> — keep the laptop awake',
       ].join('\n'), 'Select an option below ↓'),
-      buttons: menuButtons,
+      buttons: controlButtons(openCodeFeatures(client)),
     };
     if (name === 'confirm') {
       const confirmations: Record<string, { text: string; yes: string }> = {
@@ -333,7 +334,7 @@ export function openCodeControls(client: Client) {
     }
     const available = client.command ? (await client.command.list({ location: (await current()).location }, options)).data : [];
     if (name === 'commands') {
-      const builtin = ['sessions', 'continue', 'new', 'fork', 'agents', 'models', 'skills', 'mcps', 'plugins', 'settings', 'btw', 'cd', 'undo', 'redo', 'compact', 'stop', 'diff', 'history', 'copy', 'status', 'permissions', 'questions'];
+      const builtin = [...openCodeFeatures(client).filter(id => !sharedControls.includes(id) && id !== 'commands'), 'continue', 'btw', 'cd', 'undo', 'redo'];
       const entries = [...builtin.map(name => ({ name, command: `/${name}` })), ...available.filter(c => !builtin.includes(c.name)).map(c => ({ name: c.name, command: `/run ${c.name}` }))];
       const listed = page(entries, arg);
       return {

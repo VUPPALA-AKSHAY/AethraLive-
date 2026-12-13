@@ -6,7 +6,7 @@
 [![Telegram](https://img.shields.io/badge/Telegram-%40AethraLiveBot-26A5E4?logo=telegram)](https://t.me/AethraLiveBot)
 
 > **Live coding-agent activity in your private Telegram chat.**
-> Readable streaming replies, expandable thoughts and tool cards, full output attachments, and automatic pause when a run stops. Send the next task from Telegram to your selected OpenCode session. Activity is forwarded without AI summaries.
+> Send a task to OpenCode, Codex, Claude Code or Antigravity from your private Telegram chat. Browse live skills and commands, review requests and follow replies and tool activity.
 
 Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiveBot), with separate private pairings. The shared relay is hosted on Convex at `https://standing-armadillo-358.convex.site`. The CLI is published as [`aethralive`](https://www.npmjs.com/package/aethralive).
 
@@ -41,7 +41,7 @@ Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiv
 - **Expandable thoughts & tool cards** — native Telegram block quotations; tool start, input and completion update the same card.
 - **Full output attachments** — large tool outputs become `.txt` attachments with the actual content; files over 512 KiB split into byte parts.
 - **Automatic pause** — interrupting a run, an unfinished run becoming idle, or a source disconnection cancels pending presentation; the next `Running` event resumes delivery.
-- **Two-way prompting** — send the next task from Telegram to your selected OpenCode session (OpenCode only).
+- **Two-way prompting** — use `/runtimes` to choose a coding agent and `/sessions` to choose one of its chats.
 - **Agent Live View** — the `/app` mini app can stream your laptop's screen to your phone in real time while the agent works, like joining your own screen share. Start it with `/screen on` (or from the app), watch it in the app, stop with `/screen off`; frames are transient and deleted from the relay within a minute.
 - **Native Telegram controls** — the `/` command menu and menu button open paginated inline keyboards for sessions, devices, agents, models, project commands, permissions, forms and Ghost Mode. Button navigation edits one message instead of posting raw command lists.
 - **Multi-device support** — `/devices` and `/use <device-id>` resolve ambiguity across active devices.
@@ -57,13 +57,38 @@ Formerly **CodeRemote**. All users share [@AethraLiveBot](https://t.me/AethraLiv
 
 Requires **Node.js 24+** and an existing supported coding agent.
 
+### Connect through MCP
+
+With AethraLive registered as a local stdio MCP server, ask your coding agent **“Set up AethraLive for this project in Telegram.”** Open the private link it returns and tap **Start** in Telegram. Anyone who uses the link first can control the agent, so keep it private. There is no QR scan or code to type. The link expires in ten minutes.
+
+For a source checkout, build with `npm run build`. Register the command `node` with arguments like these, using absolute paths for the build and the project to follow.
+
+```json
+{
+  "mcpServers": {
+    "aethralive": {
+      "command": "node",
+      "args": ["C:/path/to/Remotecode/dist/cli.js", "mcp", "--cwd", "C:/path/to/project"]
+    }
+  }
+}
+```
+
+Use the equivalent stdio settings in hosts with a different config format. The installed CLI entry point is `aethralive mcp`. Add `--agent codex`, `--agent claude`, `--agent antigravity` or `--agent opencode` to choose a default. The server can also recognize the client name or accept the agent in the setup tool. It requires the updated Convex or local relay. Use `--relay URL` to select a self-hosted relay.
+
+- Ask the agent to check `aethralive_status` or call `aethralive_disconnect`. Closing the MCP transport disconnects its temporary Telegram device. A separately paired CLI watcher stays paired.
+- Send **`/pause`** to mute activity while working on the laptop. **`/continue`** follows the most recently updated main chat in the same project since the pause, when that information is available. Skipped output stays skipped. A quiet tab switch may be invisible to the agent. Use **`/sessions`** to pick the exact chat.
+- Pausing keeps the connection and any running task alive. It does not stop screen sharing. Use `/live off` or `/screen off` separately.
+
+### Connect through the CLI
+
 ```powershell
 npx.cmd aethralive
 ```
 
 1. On first use, send the printed **AL- code** directly to **@AethraLiveBot**. Alternatively, scan the QR/open the link and tap **Start**.
 2. Wait for **Streaming** in the terminal. AethraLive resumes your saved session automatically. On first use it selects a recent main session, preferring the current project.
-3. Keep the watcher and OpenCode running, then send your task in Telegram. Use `/sessions` to choose a different chat.
+3. Keep the watcher running and send your task in Telegram. OpenCode also needs its local service running. Use `/menu` for the current agent’s controls.
 
 Already paired? The next run resumes without another QR. After `/revoke`, run `npx aethralive` again for a fresh QR/code; the last session selection stays saved. Codes expire after ten minutes and refresh automatically while the terminal waits. A code already used by your own account reports that you are connected instead of asking you to pair again.
 
@@ -71,7 +96,7 @@ If Telegram links do not open, search for **@AethraLiveBot** inside Telegram and
 
 With multiple active devices, send `/devices` and tap the device button. `/menu` opens the full native control panel; long model/session lists use Previous and Next buttons.
 
-> End users do **not** need a bot token, a separate bot, a server, or a relay URL. Codex and JSONL currently support **viewing activity only**; Telegram task submission is implemented for OpenCode.
+> A shared relay handles Telegram credentials. For this source version, build the watcher and update the relay together. An older Convex deployment only accepts OpenCode.
 
 Existing installations retain their saved relay. To intentionally move an older local pairing to the shared bot: stop its watcher, run `aethralive unpair`, then pair again with `aethralive connect`. A self-hosted relay remains supported through `--relay`.
 
@@ -99,15 +124,29 @@ npm.cmd run build
 
 ## 🤖 Supported Agents
 
-| Agent | Observe activity | Telegram task submission | Notes |
-| --- | --- | --- | --- |
-| **OpenCode** | ✅ via official client (v2.3.x) | ✅ `session.prompt` | Discovers existing background service; never starts another session. |
-| **Codex** | ✅ experimental local-log adapter | ❌ viewing only | Tails `$CODEX_HOME/sessions` (default `~/.codex/sessions`). |
-| **JSONL** | ✅ neutral integration | ❌ viewing only | Tails a file supplied by another integration. |
+Run the watcher in the project directory. Sign in to the chosen agent locally first. AethraLive uses the same pairing for every agent.
+
+| Agent | CLI flag | Connection |
+| --- | --- | --- |
+| OpenCode | `--agent opencode` | Existing OpenCode service via the official client. Default for a new installation. |
+| Codex | `--agent codex` | [Codex ACP](https://github.com/agentclientprotocol/codex-acp) is included. On Windows the watcher prefers the user’s npm-installed Codex. Set `CODEX_PATH` to override it. |
+| Claude Code | `--agent claude` | The [Claude Agent SDK adapter](https://github.com/agentclientprotocol/claude-agent-acp) is included. |
+| Antigravity | `--agent antigravity` | Install and sign in to [Antigravity CLI](https://antigravity.google/docs/cli/acp/). Check `agy acp --help`. Use `AETHRALIVE_AGY_PATH` if the executable is outside PATH. |
+| Other ACP v1 agents | `--agent acp` | Configure a trusted local executable and argument list in `AETHRALIVE_ACP_COMMAND`. |
+| File observation | `--agent codex --observe` or `--agent jsonl --events FILE` | View only. No inbound Telegram commands. |
+
+### Switching and using agents
+
+- In Telegram, choose **Switch coding agent** in `/menu`, or send `/runtimes`. Confirm the agent to resume its saved project chat, or choose **New chat** for a fresh ACP session. Each agent keeps its own history. The OpenCode `/agents` picker still selects roles within OpenCode.
+- ACP runs over local standard input and output. The watcher lists chats for the directory it started in, resumes one when supported, and starts a new one if none exist. If another client has locked a chat, close it there, choose another with `--select-session`, or use `--new`. AethraLive streams turns it starts. Existing desktop windows may have separate sessions.
+- `/skills` shows advertised skills. Agents that expose skills as ordinary slash commands get a combined list. Choose a skill and send a task to use it once, or use `/unskill` to clear the selection. OpenCode uses its own skill loader.
+- `/commands` shows the agent’s [advertised commands](https://agentclientprotocol.com/protocol/v1/slash-commands). Open a command to see its arguments, then send `/run NAME [arguments]`. Model selection, MCP, plugins, fork and compact appear when the agent exposes them. Terminal-only shortcuts may be absent.
+- `/permissions` lets you allow a single action or deny a pending request. ACP runs accept one task at a time. Use `/stop` or wait for completion before sending another task. During a runtime change, requests addressed to the previous agent are skipped and the relay asks you to resend.
+- To connect another ACP agent without changing the watcher or relay, set a local JSON array, for example `$env:AETHRALIVE_ACP_COMMAND = '["my-agent","acp"]'` in PowerShell. Only use a trusted executable. Telegram messages are protocol inputs and cannot set the launch command.
 
 **OpenCode:** discovers an existing OpenCode v2.3.x background service through the official client. It never starts another agent session. `--opencode-url URL` selects an explicit existing endpoint; `OPENCODE_TOKEN` supplies optional bearer authentication. Source events are live-only and session/descendant scoped. Filesystem/global events without session attribution are not guessed or forwarded.
 
-**Codex:** discovers recent logs in `$CODEX_HOME/sessions` (default `~/.codex/sessions`). `--events FILE` selects an explicit Codex log. It tails newly appended assistant messages, exposed reasoning summaries, tool calls/results, and task lifecycle. Encrypted reasoning, instructions and duplicate agent-message records are ignored. This is an experimental local-log adapter verified against installed records, not an official streaming API. Text timing depends on when Codex writes its log; token-by-token output is not guaranteed.
+**Codex observation** uses recent logs in `$CODEX_HOME/sessions` (default `~/.codex/sessions`). `--events FILE` selects an explicit log. Existing observation-only configurations remain read-only until you explicitly run `--agent codex`.
 
 **Other agents:** `--agent jsonl` tails a file supplied by another integration. That integration writes the neutral `Activity` contract from `src/activity.ts`, for example:
 
@@ -119,7 +158,7 @@ npm.cmd run build
 {"agent":"My agent","session":"external","kind":"status","id":"run-1","state":"Stopped"}
 ```
 
-Kinds are `text`, `thought`, `tool`, `status`, and `notice`. Text phases are `start`, `delta`, and `end`; block IDs identify the same logical message or tool across updates. Lifecycle states include `Running`, `Completed`, `Failed`, `Idle`, `Stopped`, and `Offline`. The source must emit lifecycle signals to enable automatic stop detection. Antigravity and other editors need a source adapter/feed; they are not automatically observable just because they are installed.
+Kinds are `text`, `thought`, `tool`, `status`, and `notice`. Text phases are `start`, `delta`, and `end`. Block IDs identify the same logical message or tool across updates. Lifecycle states include `Running`, `Completed`, `Failed`, `Idle`, `Stopped`, and `Offline`. The source must emit lifecycle signals to enable automatic stop detection.
 
 ---
 
@@ -128,6 +167,9 @@ Kinds are `text`, `thought`, `tool`, `status`, and `notice`. Text phases are `st
 ```powershell
 npm.cmd start -- --agent opencode --session SESSION_ID
 npm.cmd start -- --agent codex
+npm.cmd start -- --agent claude
+npm.cmd start -- --agent antigravity
+npm.cmd start -- --agent codex --observe
 npm.cmd start -- --agent jsonl --events ./agent-events.jsonl --session external
 npm.cmd start -- agents
 npm.cmd start -- connect
@@ -177,8 +219,10 @@ aethralive ghost on|off|status|install|remove
 
 | Flag | Description |
 | --- | --- |
-| `--agent <name>` | `opencode`, `codex`, or `jsonl`. |
-| `--session <id>` | Session id (OpenCode/JSONL). |
+| `--agent <name>` | `opencode`, `codex`, `claude`, `antigravity`, `acp`, or `jsonl`. |
+| `--session <id>` | Select a listed session or identify a JSONL feed. |
+| `--new` | Start a new ACP chat in this project. |
+| `--observe` | Use Codex log observation only. |
 | `--select-session` | Show the terminal picker instead of automatically resuming/selecting a session. |
 | `--events <file>` | Events file (Codex/JSONL). |
 | `--opencode-url <url>` | Explicit OpenCode endpoint. |
@@ -231,7 +275,9 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 | File | Responsibility |
 | --- | --- |
 | `src/cli.ts` | CLI commands, QR pairing, session selection, watcher and delivery loop |
-| `src/agents.ts`, `src/adapter.ts` | Codex, JSONL and OpenCode source adapters |
+| `src/agents.ts`, `src/adapter.ts` | Adapter selection, observation feeds and native OpenCode client |
+| `src/acp.ts`, `src/acp-controls.ts` | Shared ACP lifecycle, events, commands, skills and permissions |
+| `src/catalog.ts` | Capability names, private Telegram menus and validation shared with the relays |
 | `src/activity.ts` | Source event to neutral activity conversion |
 | `src/lifecycle.ts` | Active-run state, interruption and stale-delivery cancellation |
 | `src/local.ts` | Local journal, checkpoints and batching |
@@ -245,13 +291,13 @@ One relay/update receiver must run for a bot. A local `127.0.0.1` relay is only 
 
 The CLI requests a pairing, displays a QR and polls with a separate bearer credential. Pairing tokens expire after ten minutes and are single-use. A private Telegram `/start` message completes the pairing. The relay stores hashes of pairing and device credentials; the local client keeps its own device credential in its AethraLive home directory. Protect the local home directory and relay database as sensitive data. `/revoke` revokes the sender's devices; `aethralive unpair` revokes one device. Pairing credentials are not interchangeable with the bot token.
 
-`aethralive connect` pairs without selecting an agent. `aethralive` starts watching; use `--agent opencode`, `--agent codex`, or `--agent jsonl --events <file>`. `status` reports local state and `stop` requests watcher shutdown. The default relay is localhost; remote URLs must use HTTPS. An installation tied to a different relay must currently unpair before changing it.
+`aethralive connect` pairs without selecting an agent. `aethralive` starts watching. `status` reports local state and `stop` requests watcher shutdown. The shared relay is the default. Remote URLs must use HTTPS.
 
 ### Delivery guarantees & boundaries
 
 Text is batched mechanically, without summarizing, and continues into new messages at 3,600 UTF-16 units. Telegram may rate-limit sends or edits, so the watcher retries. Events are journaled locally and delivery is at least once: a crash after Telegram accepts a message but before its receipt is saved can produce a duplicate. Interruptions suppress stale pending presentation while preserving pairing. Telegram and the relay necessarily receive the activity text; avoid sending sensitive project contents if this is unacceptable. No automatic journal-retention policy is implemented.
 
-OpenCode discovery observes an existing service and does not require modifying the user's OpenCode configuration. Other agents require an implemented adapter or a compatible JSONL producer.
+OpenCode uses its existing service. ACP processes run for the lifetime of their connection and use the locally configured agent permissions. Stopping the watcher closes that ACP connection.
 
 ---
 
@@ -363,7 +409,7 @@ Delivery is at least once. A crash after Telegram accepts a message but before i
 
 - The original relay is a long-running Node process using native SQLite. A separate Convex implementation now exists and has been deployed without Telegram activation; live end-to-end testing and cutover remain outstanding.
 - PocketBase, Cloudflare Workers, and Trigger.dev are not drop-in deployment targets for the original Node server.
-- Codex and JSONL support viewing activity only; remote prompting is OpenCode-only.
+- JSONL and explicit Codex observation are view-only. The local SQLite relay queues prompts in memory, so pending tasks expire on restart. The dashboard and screen stream require Convex.
 - No automatic journal-retention policy is implemented.
 - Real incoming Telegram task verification remains outstanding (see `todo.md` / `convex.md`).
 

@@ -5,13 +5,20 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { openCodeAdapter, type AgentAdapter } from './adapter.js';
 import { readable, type Activity } from './activity.js';
 import type { RawEvent } from './protocol.js';
+import { remoteAgents, runtimeCatalog, type RuntimeId } from './catalog.js';
 
-export const AGENTS = ['opencode', 'codex', 'jsonl'] as const;
-export async function agentAdapter(name: string, options: { url?: string; events?: string; session?: string } = {}): Promise<AgentAdapter> {
+export const RUNTIMES = remoteAgents;
+export const AGENTS = [...RUNTIMES, 'jsonl'];
+export async function agentAdapter(name: string, options: { url?: string; events?: string; session?: string; observe?: boolean; signal?: AbortSignal } = {}): Promise<AgentAdapter> {
+  if (name === 'codex' && (options.events || options.observe)) return codexAdapter(options.events);
+  if (options.observe || (options.events && name !== 'jsonl')) throw new Error('File observation is available for Codex and JSONL only.');
   if (name === 'opencode') return openCodeAdapter(options.url);
-  if (name === 'codex') return codexAdapter(options.events);
+  if (Object.hasOwn(runtimeCatalog, name) && name !== 'opencode') {
+    const { launchAcp, launchers } = await import('./acp.js');
+    return launchAcp(launchers[name as Exclude<RuntimeId, 'opencode'>](), options.signal);
+  }
   if (name === 'jsonl' && options.events) return logAdapter(resolve(options.events), 'external', options.session);
-  throw new Error(`Choose --agent opencode, codex, or jsonl (--events FILE required for jsonl).`);
+  throw new Error('Choose --agent ' + AGENTS.join('|') + ' (--events FILE required for jsonl).');
 }
 export function codexActivity(record: any, session: string): Activity | undefined {
   const p = record.payload ?? {}, a: Activity = { agent: 'Codex', session, id: p.call_id ?? p.id ?? p.turn_id ?? record.timestamp ?? 'event', kind: 'notice', root: true };
@@ -42,14 +49,16 @@ function activityRecord(record: any): Activity | undefined {
   return a;
 }
 export function logAdapter(path: string, mode: 'codex' | 'external', sessionHint = 'external'): AgentAdapter {
-  let session = sessionHint;
+  let session = sessionHint, directory: string | undefined;
   if (mode === 'codex') {
     const fd = openSync(path, 'r'); const head = Buffer.alloc(64 * 1024);
     const length = readSync(fd, head, 0, head.length, 0); closeSync(fd);
     const meta = JSON.parse(head.subarray(0, length).toString('utf8').split('\n')[0]); session = meta.payload?.id ?? sessionHint;
+    if (typeof meta.payload?.cwd === 'string') directory = meta.payload.cwd;
   }
   return {
-    async sessions() { return [{ id: session, name: `${mode === 'codex' ? 'Codex' : 'External agent'} · ${basename(path)}` }]; },
+    label: mode === 'codex' ? 'Codex' : 'External agent',
+    async sessions() { return [{ id: session, ...(directory ? { directory, updated: statSync(path).mtimeMs } : {}), name: `${mode === 'codex' ? 'Codex' : 'External agent'} · ${basename(path)}` }]; },
     async *watch(selected, signal) {
       let offset = statSync(path).size, pending = Buffer.alloc(0), offline = false;
       while (!signal.aborted) {
@@ -86,12 +95,27 @@ export function codexAdapter(explicit?: string): AgentAdapter {
   if (explicit) return logAdapter(resolve(explicit), 'codex');
   const root = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'sessions');
   if (!existsSync(root)) throw new Error('No Codex session logs found. Use --events FILE for an existing session log.');
-  const files = readdirSync(root, { recursive: true }).filter(f => typeof f === 'string' && f.endsWith('.jsonl')).map(f => join(root, String(f)))
-    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs).slice(0, 100);
-  const adapters = files.map(file => logAdapter(file, 'codex'));
   const bySession = new Map<string, AgentAdapter>();
   return {
-    async sessions() { const sessions = []; for (const adapter of adapters) { for (const s of await adapter.sessions()) { bySession.set(s.id, adapter); sessions.push(s); } } return sessions; },
+    label: 'Codex',
+    async sessions() {
+      // Re-scan on /continue so chats created while muted can be followed.
+      const files = readdirSync(root, { recursive: true }).filter(f => typeof f === 'string' && f.endsWith('.jsonl'))
+        .flatMap(f => {
+          const path = join(root, String(f));
+          try { return [{ path, updated: statSync(path).mtimeMs }]; } catch { return []; }
+        }).sort((a, b) => b.updated - a.updated).slice(0, 100);
+      const sessions = [];
+      for (const file of files) {
+        try {
+          const adapter = logAdapter(file.path, 'codex');
+          const [session] = await adapter.sessions();
+          bySession.set(session.id, adapter);
+          sessions.push(session);
+        } catch { /* A newly created log may still have a partial header. */ }
+      }
+      return sessions;
+    },
     watch(session, signal) { const adapter = bySession.get(session); if (!adapter) throw new Error('Codex session not found.'); return adapter.watch(session, signal); },
   };
 }
