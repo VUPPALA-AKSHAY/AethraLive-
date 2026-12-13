@@ -3,7 +3,7 @@
 ## Package identity
 
 - Package: `aethralive`
-- Current published version: `0.4.0`, verified as the registry's `latest` version.
+- Current submitted version: `0.4.0` (uploaded 2026-12-13, in npm's Validating state). The registry still served `0.3.9` as `latest` at submission; re-check after the automated review completes.
 - Changes in `0.4.0`: multi-agent adapters (Codex, Claude Code, Antigravity, custom ACP) through Agent Client Protocol, MCP-based Telegram setup (`aethralive mcp`), `/pause` and `/continue` resumption, runtime switching with `/runtimes`, and the VDO.Ninja live screen share. Real incoming Telegram task verification remains tracked separately in `todo.md`.
 - Registry: `https://registry.npmjs.org/`
 - npm account used: `vuppalaakshay`
@@ -56,6 +56,12 @@ npm view aethralive dist-tags --json
 ## Publication record (0.3.8 — 2026-11-24)
 
 `aethralive@0.3.8` is published and verified as the registry `latest` tag. It adds the Agent Live View: the `/app` mini app streams the paired laptop's screen (~5 fps JPEG) through the Convex relay, authorized by Telegram Mini App initData signatures; `/screen on|off|status` controls the laptop streamer. Convex production (`standing-armadillo-358`) was deployed first, the GitHub `main` push (`48d99b8`) followed, then npm publication with browser 2FA approval by the owner. Automated verification: 46 Node tests and 18 Convex tests. Package preview: 65 files, 80.5 kB, no local credentials or state. A real capture smoke test on the laptop compiled the C# helper and streamed ~4.7 fps with visually verified frames. The laptop's previous pairing was found revoked; the owner must re-pair with `npx aethralive@latest` before using the live view. Note: a PowerShell capture prototype was rejected because Windows Defender (AMSI) blocks PowerShell screen-capture streaming; the shipped capture is a small C# helper compiled with the .NET Framework compiler that ships with Windows.
+
+## Publication record (0.4.0 — 2026-12-13)
+
+`aethralive@0.4.0` was submitted to npm on 2026-12-13 and is in npm's **Validating** state: the upload succeeded (browser 2FA approved by the owner) but the automated review had not finished, so the registry still served `0.3.9` as `latest` and `GET /aethralive/0.4.0` returned 404 at submission time. The owner should re-check `npm view aethralive version` and `npm view aethralive dist-tags --json`; if validation is still pending after a day, contact npm support, since a version cannot be re-published without a new version number. Verify the tarball contents (86 files) before relying on the version.
+
+Release contents: multi-agent adapters (Codex, Claude Code, Antigravity, custom ACP) over Agent Client Protocol with `/runtimes` switching, MCP-based Telegram setup (`aethralive mcp`, `aethralive_setup`/`aethralive_status`/`aethralive_disconnect`), `/pause` and `/continue` session resumption, and the VDO.Ninja live screen share from 0.3.9. Automated verification on the release machine: 60 Node tests and 22 Convex tests passing. Package preview: 86 files, 117.1 kB, no local credentials, state or transcripts. Convex production `standing-armadillo-358` was deployed before publication and `/health` returned `{"ok":true}`. GitHub `main` was pushed as `a189d02`; unpublished working files (cookies, token-capture and environment-scan scripts, other project folders) were intentionally excluded and remain local. Note: the GitHub repository was observed as public at release time even though `github.md` describes it as private; confirm its visibility.
 
 ## Publication record (0.3.9 — 2026-11-24)
 
