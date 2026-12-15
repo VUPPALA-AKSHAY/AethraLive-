@@ -1,7 +1,7 @@
 import { commandMenu, inlineKeyboard, replyMarkup, validPresence, type ControlId } from './catalog.js';
 import { HttpError, secret, type Device, type Store } from './store.js';
 import type { TelegramApi } from './telegram.js';
-import { mcpStarting, mcpReconnecting } from './pairing.js';
+import { mcpStarting, mcpReconnecting, mcpParked, resumeWaiting, resumeCommand, mcpEnded } from './pairing.js';
 
 type Online = Device & { agent: string; controls: boolean; features: ControlId[]; seen: number };
 type Job = { id: string; device: string; agent: string; created: number; text?: string; message?: number };
@@ -15,7 +15,13 @@ export class LocalCommands {
   constructor(private store: Store, private telegram: TelegramApi) {}
   mcpStatus(user: string) {
     const id = this.store.selectedMcp(user);
-    if (!id) return;
+    if (!id) {
+      if (this.parked(user)) return mcpParked;
+      const rows = this.store.db.prepare('SELECT leaseUntil, revoked FROM devices WHERE user=? AND chat=?').all(user, user);
+      if (rows.some(d => d.leaseUntil !== null) &&
+          !rows.some(d => !d.revoked && (d.leaseUntil === null || Number(d.leaseUntil) > Date.now()))) return mcpEnded;
+      return;
+    }
     const device = this.devices(user).find(d => d.id === id);
     return device ? 'Connected. Send a task or open /menu.' : this.store.epoch(id) === undefined ? mcpStarting : mcpReconnecting;
   }
@@ -24,11 +30,16 @@ export class LocalCommands {
     for (const [id, d] of this.online) if (now - d.seen > 20000) this.online.delete(id);
     for (const [id, job] of this.jobs) if (now - job.created > 600000) this.jobs.delete(id);
     return [...this.online.values()].filter(d => d.user === user && d.chat === user &&
-      this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND revoked=0').get(d.id));
+      this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND revoked=0 AND (leaseUntil IS NULL OR leaseUntil>?)').get(d.id, now));
+  }
+  private parked(user: string) {
+    const id = this.store.setting('device:' + user);
+    return id && this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND user=? AND revoked=0 AND handoffHash IS NOT NULL AND leaseUntil<=?').get(id, user, Date.now());
   }
   private selected(user: string, devices: Online[]) {
     const id = this.store.setting('device:' + user);
     const valid = id && this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND revoked=0 AND (leaseUntil IS NULL OR leaseUntil>?)').get(id, Date.now());
+    if (!valid && this.parked(user)) return;
     return valid ? devices.find(d => d.id === id) : devices.length === 1 ? devices[0] : undefined;
   }
   private async syncMenu(user: string, devices: Online[]) {
@@ -45,7 +56,7 @@ export class LocalCommands {
     const devices = this.devices(user);
     const send = (text: string) => this.telegram.call('sendMessage', { chat_id: user, text });
     if (text === '/devices') {
-      await send(devices.map(d => d.name + ' · ' + d.agent + '\n/use ' + d.id).join('\n') || 'No active devices.');
+      await send(devices.map(d => d.name + ' · ' + d.agent + '\n/use ' + d.id).join('\n') || this.mcpStatus(user) || 'No active devices.');
       return;
     }
     if (text.startsWith('/use ')) {
@@ -57,6 +68,15 @@ export class LocalCommands {
       return;
     }
     const d = this.selected(user, devices);
+    if (!d && (resumeCommand.test(text) || text === '/pause')) {
+      const resume = resumeCommand.test(text);
+      const id = this.store.setting('device:' + user);
+      if (id && this.store.db.prepare('UPDATE devices SET resumeRequested=? WHERE id=? AND user=? AND chat=? AND revoked=0 AND handoffHash IS NOT NULL')
+        .run(resume ? Date.now() : null, id, user, user).changes) {
+        await send(resume ? resumeWaiting : mcpParked);
+        return;
+      }
+    }
     if (!d) { await send(this.mcpStatus(user) ?? (devices.length ? 'Choose a laptop with /devices.' : 'Start the watcher on your paired laptop.')); return; }
     if (text.startsWith('/') && !d.controls) { await send('This watcher does not support commands.'); return; }
     if ([...this.jobs.values()].filter(job => job.device === d.id && job.text).length >= 10) { await send('Queue full. Try again later.'); return; }
@@ -76,6 +96,15 @@ export class LocalCommands {
     const devices = this.devices(device.user);
     if (body.features) void this.syncMenu(device.user, devices);
     if (body.heartbeatOnly) return {};
+    const pending = this.store.db.prepare('SELECT resumeRequested FROM devices WHERE id=? AND handoffHash IS NOT NULL AND revoked=0 AND resumeRequested IS NOT NULL').get(device.id);
+    if (pending) {
+      this.store.db.prepare('UPDATE devices SET resumeRequested=NULL WHERE id=?').run(device.id);
+      if (Number(pending.resumeRequested) >= Date.now() - 600000) {
+        const id = secret();
+        this.jobs.set(id, { id, device: device.id, agent: body.agent, created: Date.now() });
+        return { id, text: '/continue', user: device.user };
+      }
+    }
     const job = [...this.jobs.values()].find(job => job.device === device.id && job.text);
     if (!job) return {};
     if (job.agent !== body.agent) {

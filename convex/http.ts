@@ -6,7 +6,7 @@ import { panelKey, panelMarkup, panelText, validPanel } from "../src/telegram-ui
 import { httpAction, type ActionCtx } from "./_generated/server";
 import { commandMenu, controlButtons, isControl, validPresence, inlineKeyboard, replyMarkup, type TelegramButton } from "../src/catalog";
 import { internal } from "./_generated/api";
-import { pairingCode, normalizeCode, pairingInput, pairingHelp, mcpStarting, mcpReconnecting } from "../src/pairing";
+import { validHandoff, pairingCode, normalizeCode, pairingInput, pairingHelp, mcpStarting, mcpReconnecting, mcpParked, mcpEnded } from "../src/pairing";
 
 const http = httpRouter();
 http.route({ path: "/app", method: "GET", handler: httpAction(async () => new Response(miniAppHtml, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })) });
@@ -136,6 +136,17 @@ http.route({ path: "/pairings/status", method: "GET", handler: httpAction(async 
   if (!token) return json(410, { error: "Pairing expired. Start again." });
   const status = await ctx.runQuery(internal.state.pairStatus, { pollHash: await digest(token), now: Date.now() });
   return status ? json(200, status) : json(410, { error: "Pairing expired. Start again." });
+}) });
+
+http.route({ path: "/handoff", method: "POST", handler: httpAction(async (ctx, req) => {
+  const token = bearer(req);
+  if (!token) return json(401, { error: "Missing authorization." });
+  let body;
+  try { body = await smallJson(req); } catch { return json(400, { error: "Invalid JSON." }); }
+  if (!validHandoff(body)) return json(400, { error: "Invalid handoff." });
+  const result = await ctx.runMutation(internal.state.handoff, { action: body.action, auth: await digest(token),
+    ...(body.key ? { key: await digest(body.key) } : {}), ...(body.name ? { name: body.name } : {}) });
+  return result ? json(200, result) : json(401, { error: "Handoff unavailable." });
 }) });
 
 http.route({ path: "/device", method: "GET", handler: httpAction(async (ctx, req) => {
@@ -376,7 +387,7 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     reply = await ctx.runMutation(internal.state.telegramCommand, { updateId: update.update_id, user: String(from.id), chat: String(m.chat.id), text, now: Date.now(), ...(callback && !text.startsWith('/panel ') && Number.isSafeInteger(m.message_id) ? { sourceMessage: m.message_id } : {}) }) ?? undefined;
   }
   if (reply?.startsWith('Command queued for ') || reply?.startsWith('Task queued for ')) reply = undefined;
-  if (reply && reply !== mcpStarting && reply !== mcpReconnecting && (text === '/start' || text === '/help')) {
+  if (reply && reply !== mcpStarting && reply !== mcpReconnecting && reply !== mcpEnded && reply !== mcpParked && (text === '/start' || text === '/help')) {
     directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Devices', data: '/devices' }]];
     // The first message a user sees should look like a product, not a log line.
     if (reply.startsWith('Connected.')) {

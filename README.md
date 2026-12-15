@@ -61,7 +61,7 @@ Requires **Node.js 24+** and an existing supported coding agent.
 
 ### Connect through MCP
 
-Share the AethraLive guide or configuration with your coding agent and ask to connect in your own words. **“Connect this MCP”** is enough context. Once the local stdio tools are loaded, the agent should call `aethralive_setup` for this project. Some hosts require a reload before new tools become available. Registration alone leaves Telegram disconnected.
+Share the AethraLive guide or configuration with your coding agent and ask to connect in your own words. **“Connect this MCP”** is enough context. Once the local stdio tools are loaded, the agent should call `aethralive_setup` for this project. Some hosts require a reload before new tools become available. The first connection requires Telegram approval. A previously paused project can reconnect when the new host loads MCP.
 
 Open the private link and tap **Start** in Telegram. The first person to use it can control the agent, so keep it private. The link expires in ten minutes. Wait for **Ready for your task** before sending a message. The watcher starts automatically. You don’t need a separate terminal, a QR scan or a pairing code. The agent can confirm the connection with `aethralive_status`.
 
@@ -82,8 +82,8 @@ Use the equivalent stdio settings in hosts with a different config format. The i
 
 - OpenCode shares its running chat. For Codex, Claude Code and Antigravity, MCP asks ACP to copy the selected project chat before sending tasks. The laptop keeps its original chat. Both sides can work at once and see the same files, but later messages stay separate. Avoid editing the same file in both chats at once.
 - If copying is unavailable, automatic setup can start a blank project chat and tells you in Telegram. Explicit chat selection never silently switches to a blank chat. Use `/sessions` to copy a more recent laptop conversation. The MCP status field `sessionMode` reports `shared`, `copy` or `new`.
-- Ask the agent to check `aethralive_status` or call `aethralive_disconnect`. Closing the MCP transport disconnects its temporary Telegram device. A separately paired CLI watcher stays paired.
-- Send **`/pause`** to mute activity while working on the laptop. **`/continue`** follows the most recently updated main chat in the same project since the pause, when that information is available. Skipped output stays skipped. A quiet tab switch may be invisible to the agent. Use **`/sessions`** to pick the exact chat.
+- Ask the agent to check `aethralive_status` or call `aethralive_disconnect`. Closing an unpaused MCP transport disconnects its temporary Telegram device. A separately paired CLI watcher stays paired.
+- Send **`/pause`** to mute activity while working on the laptop. After Telegram confirms the pause, you can close the app. Open the same project in another supported MCP-connected agent on this laptop using the same AethraLive home and relay. Telegram identifies the new agent and stays muted until you send **`/continue`**. That resumes the chat selected in the newly opened agent. The first connection needs a private pairing link. A paused handoff needs no new link. Use **`/revoke`** in Telegram to cancel access while the laptop is offline. **`/continue`** follows the most recently updated main chat in the same project since the pause, when that information is available. Skipped output stays skipped. A quiet tab switch may be invisible to the agent. Use **`/sessions`** to pick the exact chat.
 - Pausing keeps the connection and any running task alive. It does not stop screen sharing. Use `/live off` or `/screen off` separately.
 
 ### Connect through the CLI

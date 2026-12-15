@@ -6,7 +6,7 @@ import { activityDelivery } from './telegram-format.js';
 import { panelKey, panelMarkup, panelText, validPanel } from './telegram-ui.js';
 import { TelegramError, type TelegramApi } from './telegram.js';
 import { WIDGET_HTML, widgetData, type WidgetStatus } from './widget.js';
-import { pairingInput, pairingHelp } from './pairing.js';
+import { validHandoff, pairingInput, pairingHelp } from './pairing.js';
 import { LocalCommands } from './local-commands.js';
 
 async function json(req: IncomingMessage): Promise<any> {
@@ -177,6 +177,13 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
         if (!webhookSecret || !equal(String(req.headers['x-telegram-bot-api-secret-token'] ?? ''), webhookSecret)) throw new HttpError(401, 'Invalid webhook secret.');
         await exclusive(() => updateBody(req));
         return respond(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && path === '/handoff') {
+        const body = await json(req);
+        if (!validHandoff(body)) throw new HttpError(400, 'Invalid handoff.');
+        const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1];
+        if (!token) throw new HttpError(401, 'Missing authorization.');
+        return respond(res, 200, { ...store.handoff(token, body), dashboard: false });
       }
       const device = store.authenticate(req.headers.authorization?.replace(/^Bearer /, '') ?? '');
       if (req.method === 'POST' && path === '/commands/poll') {

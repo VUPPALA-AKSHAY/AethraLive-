@@ -48,6 +48,8 @@ export async function launchAcp(spec: Launch, signal?: AbortSignal) {
   for (const key of Object.keys(env)) {
     if (/^(TELEGRAM_|AETHRALIVE_|CONVEX_|VDO_|ADMIN_USER_ID$)/i.test(key)) delete env[key];
   }
+  // Runtime subprocesses can load the same global MCP config as the desktop host.
+  env.AETHRALIVE_BRIDGE_CHILD = '1';
   const child = spawn(spec.command, spec.args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const startup = new Promise<never>((_, reject) => child.once('error', () =>
     reject(new Error('Cannot start ' + spec.label + '. Check its executable and PATH.'))));

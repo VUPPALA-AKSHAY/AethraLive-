@@ -20,6 +20,7 @@ import { resolveLiveConfig, handleLive, liveStartupLine, launchHostCapture, stop
 import type { Action } from './protocol.js';
 import { printBanner } from './banner.js';
 import { cleanUi } from './display.js';
+import { resumeCommand } from './pairing.js';
 import { activityFor } from './activity.js';
 
 import { ApiError, request, secureRelay } from './relay-client.js';
@@ -262,6 +263,17 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     const journal = new Journal(join(directory, active.journal));
     const live = new LiveQueue(journal, session!);
     if (mcp?.pausedAt !== undefined) live.pausedAt = mcp.pausedAt;
+    const setPaused = async (paused: boolean) => {
+      if (paused) {
+        live.setPaused(true);
+        if (mcp) mcp.pausedAt = live.pausedAt;
+        await mcp?.rememberPause?.(true);
+      } else {
+        await mcp?.rememberPause?.(false);
+        live.setPaused(false);
+        if (mcp) { mcp.pausedAt = undefined; mcp.resumedHandoff = false; }
+      }
+    };
     let syncedEpoch: number | undefined;
     const syncEpoch = async () => {
       const epoch = live.epoch;
@@ -382,7 +394,13 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
         await poll({ heartbeatOnly: true });
         abort.signal.throwIfAborted();
         const detail = telegramDetail();
-        if (live.pausedAt === undefined) {
+        if (live.pausedAt !== undefined && mcp.announcePaused) {
+          await request(active.relay, '/activity', 'POST', active.credential, {
+            kind: 'text', id: 'ready-' + instance, key: 'mcp-ready-' + instance, epoch: live.epoch,
+            text: 'Connected to ' + adapter.label + ' in ' + basename(process.cwd()) + '. Updates are still paused. Use /continue to resume.',
+          }, abort.signal);
+          mcp.announcePaused = false;
+        } else if (live.pausedAt === undefined) {
           await syncEpoch();
           if (panels) await refreshPanel(true);
           else await request(active.relay, '/activity', 'POST', active.credential, {
@@ -430,19 +448,26 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 const page = menuPage(currentView(), Number(text.split(' ')[1]));
                 reply = page.text; buttons = page.buttons; format = 'html'; ok = true;
               } else if (/^\/pause$/i.test(text)) {
-                live.setPaused(true);
+                let handoffReady = true;
+                try { await setPaused(true); } catch { handoffReady = false; }
                 await syncEpoch();
                 reply = 'Updates paused. Work can continue on your laptop. Use /continue to follow the latest chat in this project. Skipped activity will stay muted.';
+                if (mcp) reply = handoffReady
+                  ? 'Updates paused. Open this project in another MCP-connected agent and send /continue here. Telegram will resume in that agent.'
+                  : 'Updates paused in this app. The relay could not save the handoff. Retry /pause before closing the app.';
                 buttons = [[{ text: 'Continue updates', data: '/continue' }, ...(features()?.includes('sessions') ? [{ text: 'Choose chat', data: '/sessions' }] : [])]];
                 ok = true;
-              } else if (live.pausedAt !== undefined && /^\/(continue|conutine|resume)$/i.test(text)) {
-                const next = resumeChat(await adapter.sessions(), activeSession, live.pausedAt);
+              } else if (live.pausedAt !== undefined && resumeCommand.test(text)) {
+                const chats = await adapter.sessions();
+                const next = mcp?.resumedHandoff
+                  ? chats.find(chat => chat.id === activeSession) ?? { id: activeSession, name: activeSession }
+                  : resumeChat(chats, activeSession, live.pausedAt);
                 if (!next) {
                   reply = 'Updates are still paused. Choose the chat to continue in /sessions.';
                   buttons = [[{ text: 'Choose chat', data: '/sessions' }]];
                 } else {
                   if (next.id !== activeSession) await switchTo(next.id);
-                  live.setPaused(false);
+                  await setPaused(false);
                   await syncEpoch();
                   reply = 'Updates resumed in ' + adapter.label + ' · ' + next.name.slice(0, 140) + '. ' + telegramDetail() + 'Only new activity will appear.';
                   buttons = [[...(features()?.includes('sessions') ? [{ text: 'Change chat', data: '/sessions' }] : []), { text: 'Pause', data: '/pause' }]];
@@ -463,7 +488,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                   const chat = (await adapter.sessions()).find(s => s.id === text.slice(10));
                   if (!chat) throw new Error('Chat unavailable. Refresh /sessions.');
                   if (chat.id !== activeSession) await switchTo(chat.id);
-                  live.setPaused(false);
+                  await setPaused(false);
                   await syncEpoch();
                   reply = 'Updates resumed in ' + chat.name + '.';
                 } else throw new Error('Read-only activity feed. Use /pause or /continue.');
@@ -550,7 +575,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                   if (control.session !== activeSession) await switchTo(control.session);
                   if (telegramDetail()) reply += '\n' + telegramDetail().trim();
                   if (live.pausedAt !== undefined) {
-                    live.setPaused(false);
+                    await setPaused(false);
                     await syncEpoch();
                     reply += '\nUpdates resumed. Only new activity will appear.';
                   }

@@ -183,11 +183,11 @@ test('MCP stdio owns pairing, pause follows the new OpenCode chat and EOF revoke
   source.listen(0, '127.0.0.1'); relay.server.listen(0, '127.0.0.1');
   await Promise.all([once(source, 'listening'), once(relay.server, 'listening')]);
   const url = (s: typeof source) => 'http://127.0.0.1:' + (s.address() as any).port;
-  const transport = new StdioClientTransport({ command: process.execPath, args: [
+  const transport = () => new StdioClientTransport({ command: process.execPath, args: [
     fileURLToPath(new URL('../cli.js', import.meta.url)), 'mcp', '--home', home,
     '--relay', url(relay.server), '--opencode-url', url(source),
   ] });
-  const client = new Client({ name: 'opencode', version: '1' });
+  let client = new Client({ name: 'opencode', version: '1' });
   const errors: Error[] = [];
   client.onerror = e => errors.push(e);
   const tool = async (name: string) => {
@@ -210,7 +210,7 @@ test('MCP stdio owns pairing, pause follows the new OpenCode chat and EOF revoke
     type: 'session.text.delta', data: { sessionID, assistantMessageID: 'assistant', ordinal: 0, delta },
   }) + '\n\n');
   try {
-    await client.connect(transport);
+    await client.connect(transport());
     assert.match(client.getInstructions()!, /connect this MCP/i);
     const tools = (await client.listTools()).tools;
     assert.equal(tools.length, 3);
@@ -273,10 +273,36 @@ test('MCP stdio owns pairing, pause follows the new OpenCode chat and EOF revoke
     emit('second', 'post-resume');
     await until(() => has('post-resume'), 'live output');
     assert.equal(has('secret-paused-text') || has('wrong-session'), false);
+    sent.length = 0;
+    await send('/pause');
+    await until(() => has('Updates paused'), 'pause before closing the app');
     await client.close();
-    await until(() => !store.db.prepare('SELECT 1 FROM devices WHERE leaseUntil IS NOT NULL AND revoked=0').get(), 'EOF revoked');
+    await until(() => !!store.db.prepare('SELECT 1 FROM devices WHERE leaseUntil=0 AND revoked=0').get(), 'parked on EOF');
+    await send('/contiune');
+    assert.ok(has('Waiting for the agent'));
     assert.equal(store.authenticate(permanent.credential).user, '101');
     assert.equal(readdirSync(home).some(f => f.startsWith('mcp-') || f === 'config.json' || f === 'pairing.png'), false);
+    client = new Client({ name: 'second-host', version: '2' });
+    const peer = `
+      require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+        const {method,id,params} = JSON.parse(line);
+        const reply = result => console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+        if (method === 'initialize') reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},fork:{}}}});
+        if (method === 'session/list') reply({sessions:[{sessionId:'current-chat',cwd:params.cwd}]});
+        if (method === 'session/fork') reply({sessionId:'mobile-copy'});
+        if (method === 'session/prompt') { require('fs').writeFileSync(process.argv[1],params.sessionId); reply({stopReason:'end_turn'}); }
+      });`;
+    const prompted = join(home, 'prompted');
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [
+      fileURLToPath(new URL('../cli.js', import.meta.url)), 'mcp', '--home', home, '--agent', 'acp', '--relay', url(relay.server),
+    ], env: { AETHRALIVE_ACP_COMMAND: JSON.stringify([process.execPath, '-e', peer, prompted]) } }));
+    await until(() => has('Updates are still paused'), 'restored pause after process restart');
+    assert.equal(JSON.parse(await tool('status')).agent, 'acp');
+    await until(() => has('Updates resumed'), 'resume restored bridge');
+    await send('work from the new agent');
+    await until(() => readdirSync(home).includes('prompted'), 'new runtime handled the task');
+    assert.equal(readFileSync(prompted, 'utf8'), 'mobile-copy');
+    assert.equal(readdirSync(home).some(f => f.startsWith('paused-')), false);
     assert.deepEqual(errors, []);
   } finally {
     await client.close();

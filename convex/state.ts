@@ -1,6 +1,6 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
-import { MCP_LEASE_MS, mcpStarting, mcpReconnecting, pairingHelp } from "../src/pairing";
+import { MCP_LEASE_MS, mcpStarting, mcpReconnecting, mcpParked, resumeCommand, resumeWaiting, mcpEnded, pairingHelp } from "../src/pairing";
 
 const active = (device: { revoked: boolean; leaseUntil?: number }, now = Date.now()) =>
   !device.revoked && (device.leaseUntil === undefined || device.leaseUntil > now);
@@ -64,6 +64,30 @@ export const device = internalQuery({
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
     return device && active(device) ? device : null;
+  },
+});
+
+export const handoff = internalMutation({
+  args: { action: v.union(v.literal("arm"), v.literal("clear"), v.literal("park"), v.literal("claim")), auth: v.string(), key: v.optional(v.string()), name: v.optional(v.string()) },
+  handler: async (ctx, { action, auth, key, name }) => {
+    const device = action === "claim"
+      ? await ctx.db.query("devices").withIndex("by_handoff", q => q.eq("handoffHash", auth)).unique()
+      : await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", auth)).unique();
+    if (!device || device.revoked || device.leaseUntil === undefined) return null;
+    if (action === "claim" && key && name) {
+      if (device.credentialHash === key) return { device: device._id };
+      await ctx.db.patch(device._id, { revoked: true, handoffHash: undefined });
+      const next = await ctx.db.insert("devices", { name, credentialHash: key, handoffHash: auth, resumeRequested: device.resumeRequested, chat: device.chat, user: device.user, revoked: false, leaseUntil: Date.now() + MCP_LEASE_MS });
+      const selected = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", device.user)).unique();
+      if (selected?.device === device._id) await ctx.db.patch(selected._id, { device: next });
+      return { device: next };
+    }
+    if (!active(device)) return null;
+    if (action === "park" && device.handoffHash) await ctx.db.patch(device._id, { leaseUntil: 0, lastSeen: undefined });
+    else if (action === "clear") await ctx.db.patch(device._id, { handoffHash: undefined, resumeRequested: undefined });
+    else if (action === "arm" && key) await ctx.db.patch(device._id, { handoffHash: key });
+    else return null;
+    return { device: device._id };
   },
 });
 
@@ -186,9 +210,19 @@ export const telegramCommand = internalMutation({
     const previous = await ctx.db.query("updates").withIndex("by_update", q => q.eq("updateId", args.updateId)).unique();
     if (previous) return null;
     await ctx.db.insert("updates", { updateId: args.updateId, completed: true });
-    const paired = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => active(d, args.now) && d.chat === args.chat);
+    const history = (await ctx.db.query("devices").withIndex("by_user", q => q.eq("user", args.user)).collect()).filter(d => d.chat === args.chat);
+    const paired = history.filter(d => active(d, args.now));
     const devices = paired.filter(d => (d.lastSeen ?? 0) >= args.now - 20000 && d.session);
     const selected = await ctx.db.query("selections").withIndex("by_user", q => q.eq("user", args.user)).unique();
+    const parked = history.find(d => d._id === selected?.device && d.handoffHash && !d.revoked && !active(d, args.now));
+    const waiting = history.find(d => d._id === selected?.device && d.handoffHash && !d.revoked && !devices.some(live => live._id === d._id));
+    if (waiting && (resumeCommand.test(args.text) || args.text === '/pause')) {
+      const resume = resumeCommand.test(args.text);
+      await ctx.db.patch(waiting._id, { resumeRequested: resume ? args.now : undefined });
+      return resume ? resumeWaiting : mcpParked;
+    }
+    if (parked && !args.text.startsWith('/use ') && (args.text !== '/devices' || !devices.length)) return mcpParked;
+    if (!paired.length && history.some(d => d.leaseUntil !== undefined)) return mcpEnded;
     const target = paired.find(d => d._id === selected?.device) ?? (paired.length === 1 ? paired[0] : undefined);
     // The selected MCP device can be starting even when another device is online.
     if (target?.leaseUntil !== undefined && !devices.some(d => d._id === target._id) &&
@@ -236,6 +270,13 @@ export const takeCommand = internalMutation({
     await ctx.db.patch(device._id, { lastSeen: args.now, ...(device.leaseUntil !== undefined ? { leaseUntil: args.now + MCP_LEASE_MS } : {}), agent: args.agent, session: args.session, features: args.features, ...(args.controls === undefined ? {} : { controls: args.controls }) });
     const presence = { authorized: true as const, ...(changed ? { menuUser: device.user } : {}) };
     if (args.heartbeatOnly) return presence;
+    if (device.resumeRequested !== undefined) {
+      await ctx.db.patch(device._id, { resumeRequested: undefined });
+      if (device.handoffHash && device.resumeRequested >= args.now - 600000) {
+        const id = await ctx.db.insert("commands", { device: device._id, agent: args.agent, session: args.session, text: '/continue', created: args.now, delivered: true });
+        return { ...presence, text: '/continue', id, user: device.user };
+      }
+    }
     const command = await ctx.db.query("commands").withIndex("by_device", q => q.eq("device", device._id).eq("delivered", false)).first();
     if (!command) return presence;
     // A prompt typed while /new or /sessions switches the chat must follow the

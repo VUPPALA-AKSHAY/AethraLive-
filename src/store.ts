@@ -24,6 +24,9 @@ export class Store {
     if (!(this.db.prepare('PRAGMA table_info(pairings)').all() as any[]).some(c => c.name === 'code')) this.db.exec('ALTER TABLE pairings ADD COLUMN code TEXT');
     if (!(this.db.prepare('PRAGMA table_info(pairings)').all() as any[]).some(c => c.name === 'mcp')) this.db.exec('ALTER TABLE pairings ADD COLUMN mcp INTEGER DEFAULT 0');
     if (!(this.db.prepare('PRAGMA table_info(devices)').all() as any[]).some(c => c.name === 'leaseUntil')) this.db.exec('ALTER TABLE devices ADD COLUMN leaseUntil INTEGER');
+    if (!this.db.prepare('PRAGMA table_info(devices)').all().some(c => c.name === 'handoffHash')) this.db.exec('ALTER TABLE devices ADD COLUMN handoffHash TEXT');
+    if (!this.db.prepare('PRAGMA table_info(devices)').all().some(c => c.name === 'resumeRequested')) this.db.exec('ALTER TABLE devices ADD COLUMN resumeRequested INTEGER');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS devices_handoff ON devices(handoffHash)');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS pairings_code ON pairings(code)');
   }
   createPair(name: string, mcp = false) {
@@ -57,6 +60,34 @@ export class Store {
     const id = this.setting('device:' + user);
     return id && this.db.prepare('SELECT id FROM devices WHERE id=? AND user=? AND chat=? AND revoked=0 AND leaseUntil>?')
       .get(id, user, user, Date.now()) ? id : undefined;
+  }
+  handoff(credential: string, body: { action: string; key?: string; name?: string }) {
+    const auth = hash(credential);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let device: string;
+      if (body.action === 'claim') {
+        const old = this.db.prepare('SELECT * FROM devices WHERE handoffHash=? AND revoked=0').get(auth);
+        if (!old) throw new HttpError(401, 'Handoff unavailable.');
+        const key = hash(body.key!);
+        device = String(old.id);
+        if (key !== old.credential) {
+          device = secret();
+          this.db.prepare('UPDATE devices SET revoked=1, handoffHash=NULL WHERE id=?').run(old.id);
+          this.db.prepare('INSERT INTO devices(id,credential,chat,user,name,leaseUntil,handoffHash,resumeRequested) VALUES(?,?,?,?,?,?,?,?)')
+            .run(device, key, old.chat, old.user, body.name!, Date.now() + MCP_LEASE_MS, auth, old.resumeRequested);
+          if (this.setting('device:' + old.user) === old.id) this.setSetting('device:' + old.user, device);
+        }
+      } else {
+        device = this.authenticate(credential).id;
+        const result = body.action === 'park'
+          ? this.db.prepare('UPDATE devices SET leaseUntil=0 WHERE id=? AND handoffHash IS NOT NULL').run(device)
+          : this.db.prepare('UPDATE devices SET handoffHash=?, resumeRequested=NULL WHERE id=? AND leaseUntil IS NOT NULL').run(body.action === 'arm' ? hash(body.key!) : null, device);
+        if (!result.changes) throw new HttpError(401, 'Handoff unavailable.');
+      }
+      this.db.exec('COMMIT');
+      return { device };
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   renewLease(id: string) {
     const now = Date.now();

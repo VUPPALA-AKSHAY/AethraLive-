@@ -50,8 +50,34 @@ test('MCP links cancel atomically and only live MCP devices can extend their lea
   expect(await command(5, 130000, '/start')).toContain('Reconnecting');
   expect((await poll(180000)).authorized).toBe(true);
   expect((await poll(310000)).authorized).toBe(false);
+  expect(await command(6, 310001, '/continue')).toContain('Your previous Telegram bridge ended');
   await t.mutation(internal.state.cancelMcp, { pollHash: 'p' });
   expect(await t.query(internal.state.device, { credentialHash: 'secret' })).toBeNull();
+});
+
+test('a paused handoff survives an expired lease, switches devices once per credential, and honors revoke', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  await t.mutation(internal.state.limitedPair, { name: 'OpenCode', tokenHash: 'p', pollHash: 'q', credentialHash: 'old', mcp: true, now, expires: now + 600000 });
+  await t.mutation(internal.state.consumePairUpdate, { tokenHash: 'p', chat: '1', user: '1', now, updateId: 1 });
+  const act = (action: 'arm' | 'park' | 'claim' | 'clear', auth: string, key?: string) =>
+    t.mutation(internal.state.handoff, { action, auth, key, ...(action === 'claim' ? { name: 'Codex' } : {}) });
+  await act('arm', 'old', 'handoff');
+  await act('park', 'old');
+  expect(await t.query(internal.state.device, { credentialHash: 'old' })).toBeNull();
+  const command = (updateId: number) => t.mutation(internal.state.telegramCommand, { updateId, now, text: '/continue', user: '1', chat: '1' });
+  expect(await command(2)).toContain('Waiting for the agent');
+  expect(await act('claim', 'wrong', 'new')).toBeNull();
+  const next = await act('claim', 'handoff', 'new');
+  expect(next?.device).toBeTruthy();
+  expect(await act('claim', 'handoff', 'new')).toEqual(next);
+  expect(await act('park', 'old')).toBeNull();
+  expect(await command(3)).toContain('Waiting for the agent');
+  const poll = () => t.mutation(internal.state.takeCommand, { credentialHash: 'new', agent: 'codex', session: 'current', now });
+  expect(await poll()).toMatchObject({ text: '/continue' });
+  expect(await poll()).not.toHaveProperty('text');
+  await act('park', 'new');
+  await t.mutation(internal.state.revokeUser, { user: '1' });
+  expect(await act('claim', 'handoff', 'after-revoke')).toBeNull();
 });
 
 test('live Telegram panel is opt-in, scoped to one device and edited when its agent changes', async () => {

@@ -4,8 +4,8 @@ import { v } from "convex/values";
 export default defineSchema({
   pairings: defineTable({ mcp: v.optional(v.boolean()), tokenHash: v.string(), codeHash: v.optional(v.string()), pollHash: v.string(), credentialHash: v.string(), name: v.string(), expires: v.number(), device: v.optional(v.id("devices")) })
     .index("by_token", ["tokenHash"]).index("by_code", ["codeHash"]).index("by_poll", ["pollHash"]).index("by_expiry", ["expires"]),
-  devices: defineTable({ leaseUntil: v.optional(v.number()), credentialHash: v.string(), chat: v.string(), user: v.string(), name: v.string(), revoked: v.boolean(), epoch: v.optional(v.number()), lastSeen: v.optional(v.number()), agent: v.optional(v.string()), session: v.optional(v.string()), controls: v.optional(v.boolean()), features: v.optional(v.array(v.string())) })
-    .index("by_credential", ["credentialHash"]).index("by_user", ["user"]),
+  devices: defineTable({ handoffHash: v.optional(v.string()), resumeRequested: v.optional(v.number()), leaseUntil: v.optional(v.number()), credentialHash: v.string(), chat: v.string(), user: v.string(), name: v.string(), revoked: v.boolean(), epoch: v.optional(v.number()), lastSeen: v.optional(v.number()), agent: v.optional(v.string()), session: v.optional(v.string()), controls: v.optional(v.boolean()), features: v.optional(v.array(v.string())) })
+    .index("by_handoff", ["handoffHash"]).index("by_credential", ["credentialHash"]).index("by_user", ["user"]),
   receipts: defineTable({ device: v.id("devices"), operation: v.string(), fingerprint: v.string() })
     .index("by_operation", ["device", "operation"]),
   messages: defineTable({ device: v.id("devices"), key: v.string(), message: v.number() })
