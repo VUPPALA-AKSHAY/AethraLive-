@@ -13,6 +13,24 @@ data/
 run-logs/
 session-*.md
 
+# Local motion-graphics and video production workspaces
+aethra-study/
+aethralive-video/
+aethralive-away/
+aethralive-astra/
+aethralive-express/
+aethralive-express-master/
+aethralive-launch/
+aethralive-orange/
+aethralive-orbit/
+aethralive-signal/
+aethralive-studio/
+astra-study/
+video-reference/
+*.mp4
+*.mov
+*.webm
+
 # Keep working notes local; ship the README and the release/implementation docs
 *.md
 !/README.md
