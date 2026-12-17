@@ -4,7 +4,7 @@ import { miniAppHtml } from "./miniapp";
 import { activityDelivery } from "../src/telegram-format";
 import { panelKey, panelMarkup, panelText, validPanel } from "../src/telegram-ui";
 import { httpAction, type ActionCtx } from "./_generated/server";
-import { commandMenu, controlButtons, isControl, validPresence, inlineKeyboard, replyMarkup, type TelegramButton } from "../src/catalog";
+import { commandMenu, controlButtons, isControl, validPresence, inlineKeyboard, replyMarkup, searchMarkup, searchPrompt, telegramInput, type TelegramButton } from "../src/catalog";
 import { internal } from "./_generated/api";
 import { validHandoff, pairingCode, normalizeCode, pairingInput, pairingHelp, mcpStarting, mcpReconnecting, mcpParked, mcpEnded } from "../src/pairing";
 
@@ -253,25 +253,34 @@ http.route({ path: "/activity", method: "POST", handler: httpAction(async (ctx, 
   finally { await ctx.runMutation(internal.state.finish, { id: device._id, owner, operation: a.id, fingerprint, ...(key ? { key } : {}), ...(message !== undefined ? { message } : {}), success }); }
 }) });
 
-// Never change another user's command picker or register arbitrary agent strings.
+// Scope each registration to a single chat and validate command names.
 async function syncMenu(ctx: ActionCtx, user: string) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) return;
   const selected = await ctx.runQuery(internal.state.viewerDevice, { user });
-  const commands = commandMenu((selected?.features ?? []).filter(isControl));
-  await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+  const commands = commandMenu((selected?.features ?? []).filter(isControl), true, selected ?? {});
+  const response = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ commands, scope: { type: 'chat', chat_id: user } }), signal: AbortSignal.timeout(4000),
-  }).catch(() => {}); // /menu remains authoritative if Telegram is unavailable.
+  }).catch(() => undefined);
+  const accepted = response?.ok && (await response.json().catch(() => undefined) as any)?.ok;
+  // Registrations run in different HTTP actions. If this request finished
+  // after a newer one, have the next heartbeat publish the current picker.
+  const current = await ctx.runQuery(internal.state.viewerDevice, { user });
+  if (!current) return;
+  const outdated = JSON.stringify(commands) !== JSON.stringify(commandMenu((current.features ?? []).filter(isControl), true, current));
+  if (outdated || !accepted) {
+    await ctx.runMutation(internal.state.retryMenu, { device: current._id, at: Date.now() + (outdated ? 0 : 15000) });
+  }
 }
 
 http.route({ path: "/commands/poll", method: "POST", handler: httpAction(async (ctx, req) => {
   const token = bearer(req);
   if (!token) return json(401, { error: "Device is unpaired or revoked." });
   let body: any;
-  try { body = await smallJson(req); } catch { return json(400, { error: "Invalid request." }); }
+  try { body = await smallJson(req, 8192); } catch { return json(400, { error: "Invalid request." }); }
   if (!validPresence(body)) return json(400, { error: "Unsupported agent, controls or session." });
-  const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, controls: body.controls, features: body.features, epoch: body.epoch, heartbeatOnly: body.heartbeatOnly, now: Date.now() });
+  const result = await ctx.runMutation(internal.state.takeCommand, { credentialHash: await digest(token), agent: body.agent, session: body.session, controls: body.controls, features: body.features, desktop: body.desktop, slash: body.slash, epoch: body.epoch, heartbeatOnly: body.heartbeatOnly, now: Date.now() });
   if (!result.authorized) return json(401, { error: "Device is unpaired or revoked." });
   if ('menuUser' in result && result.menuUser) await syncMenu(ctx, result.menuUser);
   if ('skipped' in result && result.skipped && process.env.TELEGRAM_BOT_TOKEN) {
@@ -353,7 +362,7 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     try { const data = JSON.parse(m.web_app_data.data); if (typeof data.text !== 'string' || !data.text.trim() || data.text.length > 4000) throw new Error(); submitted = data.text; }
     catch { return json(400, { error: 'Invalid dashboard action.' }); }
   }
-  const text = String(callback ? callbackData : submitted ?? m.text ?? "").trim().replace(/^\/(start|help|revoke)@\w+(?=\s|$)/i, '/$1'), match = pairingInput(text);
+  const text = telegramInput(m, callbackData, submitted), match = pairingInput(text);
   if (!Number.isSafeInteger(update.update_id)) return json(400, { error: "Invalid update." });
   if (callback) {
     const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -411,6 +420,15 @@ http.route({ path: "/telegram/webhook", method: "POST", handler: httpAction(asyn
     directButtons = [[{ text: '🎛 Open controls', data: '/menu' }, { text: '💻 Change device', data: '/devices' }]];
     reply = `<b>✅  DEVICE SELECTED</b>\n<blockquote>${html(reply)}</blockquote>\n<i>Your next message goes to its active session</i>`;
     directFormat = 'html';
+  }
+  if (reply === searchPrompt) {
+    const token = process.env.TELEGRAM_BOT_TOKEN;
+    if (!token) return json(503, { error: 'Bot unavailable.' });
+    const sent = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ chat_id: m.chat.id, text: searchPrompt, reply_markup: searchMarkup }),
+    });
+    return json(sent.ok ? 200 : 502, { ok: sent.ok });
   }
   if (reply && directFormat === undefined) {
     if (reply.startsWith('Task queued')) {

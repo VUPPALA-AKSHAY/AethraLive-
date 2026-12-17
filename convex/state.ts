@@ -1,5 +1,6 @@
 import { internalMutation, internalQuery } from "./_generated/server";
 import { v } from "convex/values";
+import { disconnectedMenu, openSearch, searchPrompt } from "../src/catalog";
 import { MCP_LEASE_MS, mcpStarting, mcpReconnecting, mcpParked, resumeCommand, resumeWaiting, mcpEnded, pairingHelp } from "../src/pairing";
 
 const active = (device: { revoked: boolean; leaseUntil?: number }, now = Date.now()) =>
@@ -224,10 +225,12 @@ export const telegramCommand = internalMutation({
     if (parked && !args.text.startsWith('/use ') && (args.text !== '/devices' || !devices.length)) return mcpParked;
     if (!paired.length && history.some(d => d.leaseUntil !== undefined)) return mcpEnded;
     const target = paired.find(d => d._id === selected?.device) ?? (paired.length === 1 ? paired[0] : undefined);
+    if (target?.controls && openSearch(args.text)) return searchPrompt;
     // The selected MCP device can be starting even when another device is online.
     if (target?.leaseUntil !== undefined && !devices.some(d => d._id === target._id) &&
         !args.text.startsWith('/use ') && (args.text !== '/devices' || !devices.length)) {
-      return target.lastSeen === undefined ? mcpStarting : mcpReconnecting;
+      return target.lastSeen === undefined ? mcpStarting
+        : disconnectedMenu(args.text, target.features ?? [], true, target) ?? mcpReconnecting;
     }
     const offline = paired.length ? 'Your Telegram is paired, but the laptop watcher is offline or still connecting. Run npx aethralive on that laptop. No new QR is needed. Wait for "Streaming" in the terminal, then send your task.' : 'No active connection. ' + pairingHelp;
     if (args.text === '/start' || args.text === '/help') return devices.length ? 'Connected. Send a task to continue your session, or use /menu for controls and /sessions to change chats. Use /pause to mute updates and /continue to resume. Use /devices if you have multiple laptops.' : offline;
@@ -258,16 +261,30 @@ export const telegramCommand = internalMutation({
   },
 });
 
+export const retryMenu = internalMutation({
+  args: { device: v.id("devices"), at: v.number() },
+  handler: async (ctx, args) => {
+    const device = await ctx.db.get(args.device);
+    if (device && active(device)) await ctx.db.patch(args.device, { menuRetryAt: Math.min(device.menuRetryAt ?? args.at, args.at) });
+  },
+});
+
 // Marking a task delivered before returning it avoids executing it twice after
 // reconnect, at the cost of possible loss if the client crashes afterward.
 export const takeCommand = internalMutation({
-  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()), heartbeatOnly: v.optional(v.boolean()), features: v.optional(v.array(v.string())), epoch: v.optional(v.number()) },
+  args: { credentialHash: v.string(), agent: v.string(), session: v.string(), now: v.number(), controls: v.optional(v.boolean()), heartbeatOnly: v.optional(v.boolean()), features: v.optional(v.array(v.string())), epoch: v.optional(v.number()),
+    desktop: v.optional(v.union(v.literal('codex'), v.literal('claude'), v.literal('antigravity'))), slash: v.optional(v.array(v.string())) },
   handler: async (ctx, args) => {
     const device = await ctx.db.query("devices").withIndex("by_credential", q => q.eq("credentialHash", args.credentialHash)).unique();
     if (!device || !active(device, args.now)) return { authorized: false as const };
     if (args.epoch !== undefined && device.epoch !== undefined && args.epoch < device.epoch) return { authorized: true as const };
-    const changed = args.features && (device.agent !== args.agent || device.features?.join() !== args.features.join());
-    await ctx.db.patch(device._id, { lastSeen: args.now, ...(device.leaseUntil !== undefined ? { leaseUntil: args.now + MCP_LEASE_MS } : {}), agent: args.agent, session: args.session, features: args.features, ...(args.controls === undefined ? {} : { controls: args.controls }) });
+    const changed = args.features && (device.agent !== args.agent || device.features?.join() !== args.features.join() ||
+      device.desktop !== args.desktop || device.slash?.join() !== args.slash?.join() ||
+      (device.menuRetryAt !== undefined && args.now >= device.menuRetryAt) || args.now - (device.lastSeen ?? 0) > 20000);
+    const seen = Math.max(device.lastSeen ?? 0, args.now);
+    await ctx.db.patch(device._id, { lastSeen: seen, ...(device.leaseUntil !== undefined ? { leaseUntil: seen + MCP_LEASE_MS } : {}),
+      agent: args.agent, session: args.session, features: args.features, desktop: args.desktop, slash: args.slash,
+      ...(changed ? { menuRetryAt: undefined } : {}), ...(args.controls === undefined ? {} : { controls: args.controls }) });
     const presence = { authorized: true as const, ...(changed ? { menuUser: device.user } : {}) };
     if (args.heartbeatOnly) return presence;
     if (device.resumeRequested !== undefined) {

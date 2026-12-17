@@ -188,13 +188,17 @@ export class AcpControls {
       return this.list(name, skills === this.commands ? 'Skills and slash commands' : 'Skills', arg,
         skills.map(c => ({ label: invocation(c.name), action: () => this.choose(c) })), 'Choose one for your next task.');
     }
-    if (name === 'commands') {
+    if (name === 'commands' || name === 'describe') {
       const items = this.commands.map(c => ({ label: invocation(c.name), action: () => {
         if (c.name.startsWith('$')) return this.choose(c);
         return reply('<b>' + escapeHtml(invocation(c.name)) + '</b>\n' + escapeHtml(short(c.description, 450)) +
           '\nUse <code>/run ' + escapeHtml(c.name) + ' ' + escapeHtml(short(c.input?.hint || '[arguments]', 160)) + '</code>.',
           [this.button('Run without arguments', () => this.run(c.name, ''))]);
       } }));
+      if (name === 'describe') {
+        const item = items.find(i => i.label === invocation(arg));
+        return item ? item.action() : reply('Command unavailable. Refresh /commands.');
+      }
       return this.list(name, 'Agent commands', arg, items, 'Tap a command for details. Use /menu for AethraLive controls.');
     }
     if (name === 'run') {

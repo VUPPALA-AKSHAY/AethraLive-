@@ -3,17 +3,18 @@ import assert from 'node:assert/strict';
 import { createServer, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Store } from '../store.js';
 import { createRelay } from '../relay.js';
 import { LiveQueue, resumeChat } from '../lifecycle.js';
 import { Journal } from '../local.js';
-import { codexAdapter } from '../agents.js';
+import { agentAdapter, codexAdapter, CodexConnectionError } from '../agents.js';
 import { validPresence } from '../catalog.js';
 
 test('read-only Codex discovers a chat created during pause and file feeds expose limited menus', async () => {
@@ -45,6 +46,59 @@ test('read-only Codex discovers a chat created during pause and file feeds expos
   }
 });
 
+test('shared Codex queues literal text for the selected laptop thread and streams its next reply', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aethralive-shared-'));
+  const saved = { CODEX_HOME: process.env.CODEX_HOME, CODEX_PATH: process.env.CODEX_PATH, APPDATA: process.env.APPDATA };
+  const id = '12345678-1234-1234-1234-123456789abc';
+  const other = '87654321-1234-1234-1234-123456789abc';
+  const log = join(home, 'sessions', id + '.jsonl');
+  const record = (payload: object) => JSON.stringify(payload) + '\n';
+  const metadata = record({ type: 'session_meta', payload: { id, cwd: process.cwd(), instructions: 'x'.repeat(70000) } });
+  const controller = new AbortController();
+  try {
+    process.env.CODEX_HOME = home;
+    mkdirSync(join(home, 'sessions'));
+    writeFileSync(log, metadata);
+    writeFileSync(join(home, 'sessions', other + '.jsonl'), record({ type: 'session_meta', payload: { id: other, cwd: home } }));
+    const dir = join(home, 'npm/node_modules/@openai/codex/bin');
+    mkdirSync(dir, { recursive: true });
+    const launcher = join(dir, 'codex.js');
+    writeFileSync(launcher, '#!/usr/bin/env node\n' +
+      "if (process.argv.includes('--help')) console.log('--thread --message'); else require('node:fs').writeFileSync(" +
+      JSON.stringify(join(home, 'queued')) + ", JSON.stringify(process.argv.slice(2)))", { mode: 0o700 });
+    if (process.platform === 'win32') { process.env.APPDATA = home; delete process.env.CODEX_PATH; }
+    else process.env.CODEX_PATH = launcher;
+    // Standalone watchers and /runtime switches don't supply an MCP project.
+    const a = await agentAdapter('codex');
+    assert.equal(a.telegramMode, 'shared');
+    const mcp = await agentAdapter('codex', { project: process.cwd() });
+    assert.equal(mcp.telegramMode, 'shared');
+    assert.ok(a?.select && a.prompt);
+    assert.deepEqual((await a.sessions()).map(chat => chat.id), [id]);
+    await assert.rejects(a.select(other));
+    await a.select(id);
+    let ready = false;
+    const stream = a.watch(id, controller.signal, () => { ready = true; })[Symbol.asyncIterator]();
+    const next = stream.next();
+    assert.ok(ready);
+    const text = '--test & echo "literal"\nsecond line';
+    await a.prompt(id, text, controller.signal);
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'queued'), 'utf8')), ['queue', '--thread', id, '--message=' + text]);
+    writeFileSync(log, metadata + record({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'laptop reply' } }));
+    assert.equal((await next).value.activity.text, 'laptop reply');
+    // Missing CLI support must never trigger an automatic ACP takeover.
+    process.env.CODEX_PATH = join(home, 'missing-codex');
+    await assert.rejects(agentAdapter('codex'), CodexConnectionError);
+    await assert.rejects(agentAdapter('codex', { project: process.cwd() }), CodexConnectionError);
+    controller.abort();
+    await stream.return?.();
+  } finally {
+    controller.abort();
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    if (resolve(home).startsWith(resolve(tmpdir()) + sep)) rmSync(home, { recursive: true, force: true });
+  }
+});
+
 async function until(check: () => boolean, label: string) {
   const end = Date.now() + 10000;
   while (!check()) {
@@ -52,6 +106,99 @@ async function until(check: () => boolean, label: string) {
     await delay(40);
   }
 }
+
+test('Claude channel shares the active laptop session, queues during work and only mirrors new visible replies', { timeout: 45000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aethralive-channel-'));
+  const store = new Store(join(home, 'relay.sqlite'));
+  const sent: string[] = [];
+  const relay = createRelay(store, { async call(_method, data) {
+    if (typeof data.text === 'string') sent.push(data.text);
+    return { message_id: sent.length };
+  } }, 'test_bot', undefined, false);
+  const session = 'b993e1fe-84af-46a7-a751-252d531a0a96';
+  const directory = join(home, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'));
+  mkdirSync(directory, { recursive: true });
+  const path = join(directory, session + '.jsonl');
+  const record = (uuid: string, text: string, extra = {}) => JSON.stringify({
+    type: 'assistant', uuid, sessionId: session, cwd: process.cwd(), timestamp: new Date().toISOString(),
+    message: { content: [{ type: 'thinking', thinking: 'private' }, { type: 'text', text }], stop_reason: 'end_turn' }, ...extra,
+  }) + '\n';
+  writeFileSync(path, record('prior', 'prior history'));
+  const client = new Client({ name: 'claude-code', version: '2.1.195' });
+  const messages: { content: string; meta: { message_id: string } }[] = [];
+  client.setNotificationHandler(z.object({
+    method: z.literal('notifications/claude/channel'),
+    params: z.object({ content: z.string(), meta: z.object({ message_id: z.string() }) }),
+  }), ({ params }) => { messages.push(params); });
+  const send = (id: number, text: string) => relay.update({ update_id: id, message: {
+    chat: { id: 101, type: 'private' }, from: { id: 101 }, text,
+  } });
+  const call = async (name: string) => {
+    const r = await client.callTool({ name: 'aethralive_' + name, arguments: {} });
+    assert.ok(!r.isError);
+    return (r.content as { text: string }[])[0].text;
+  };
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [
+      fileURLToPath(new URL('../cli.js', import.meta.url)), 'mcp', '--agent', 'claude', '--claude-channel',
+      '--session', session, '--home', home, '--relay', 'http://127.0.0.1:' + (relay.server.address() as any).port,
+    ], env: { CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_SESSION_ID: session } }));
+    assert.deepEqual(client.getServerCapabilities()?.experimental?.['claude/channel'], {});
+    const token = (await call('setup')).match(/start=([\w-]{43})/)![1];
+    await send(1, '/start ' + token);
+    await until(() => sent.some(s => s.includes('Ready for your task')), 'Claude ready');
+    assert.deepEqual(JSON.parse(await call('status')), { agent: 'claude', session, connected: true, paused: false, sessionMode: 'shared' });
+    appendFileSync(path, record('local', '', { type: 'user', message: { content: 'desktop prompt' } }));
+    await until(() => sent.some(s => s.includes('Working')), 'laptop working');
+    appendFileSync(path, record('start-tool', '', { message: { content: [
+      { type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', private_key: 'private' } },
+    ] } }) + record('finish-tool', '', { type: 'user', message: { content: [
+      { type: 'tool_result', tool_use_id: 'bash-1', content: [{ type: 'text', text: 'tests passed' }] },
+    ] } }));
+    await until(() => sent.some(s => s.includes('Bash') && s.includes('npm test') && s.includes('tests passed')), 'Claude tool result');
+    appendFileSync(path, record('host-tools', '', { message: { content: [
+      { type: 'server_tool_use', id: 'server-1', name: 'web_search', input: { query: 'project docs' } },
+      { type: 'web_search_tool_result', tool_use_id: 'server-1', content: [
+        { type: 'web_search_result', title: 'Getting started', encrypted_content: 'private' },
+      ] },
+      { type: 'tool_use', id: 'pairing', name: 'mcp__aethralive__aethralive_setup' },
+    ] } }) + record('setup-result', '', { type: 'user', message: { content: [
+      { type: 'tool_result', tool_use_id: 'pairing', content: 'private pairing token' },
+    ] } }));
+    await until(() => sent.some(s => s.includes('project docs') && s.includes('Getting started')), 'Claude search results');
+    await send(2, 'one');
+    await send(2, 'one');
+    await send(3, 'two');
+    await until(() => messages.length === 2, 'received both prompts in the same MCP client');
+    assert.deepEqual(messages.map(m => m.content), ['one', 'two']);
+    assert.notEqual(messages[0].meta.message_id, messages[1].meta.message_id);
+    const reply = record('first', 'first response');
+    appendFileSync(path, record('side', 'unrelated', { isSidechain: true }) + record('foreign', 'unrelated', { sessionId: 'other' }) + reply + reply);
+    const next = Buffer.from(record('second', 'next \u2713 response'));
+    const split = next.indexOf(Buffer.from('\u2713')) + 1;
+    appendFileSync(path, next.subarray(0, split));
+    await until(() => sent.some(s => s.includes('first response')), 'first answer');
+    appendFileSync(path, next.subarray(split));
+    await until(() => sent.some(s => s.includes('next \u2713 response')), 'second answer');
+    assert.equal(sent.filter(s => s.includes('first response')).length, 1);
+    assert.doesNotMatch(sent.join('\n'), /prior history|desktop prompt|private|unrelated/);
+    await send(4, '/pause');
+    await until(() => sent.some(s => s.includes('Updates paused')), 'pause');
+    appendFileSync(path, record('muted', 'hidden answer'));
+    await send(5, 'muted prompt');
+    await until(() => sent.some(s => s.includes('Updates are paused')), 'paused prompt refused');
+    await send(6, '/continue');
+    await until(() => sent.some(s => s.includes('Updates resumed')), 'same Claude session resumed');
+    assert.equal(messages.length, 2);
+    assert.ok(!sent.some(s => s.includes('hidden answer')));
+  } finally {
+    await client.close();
+    relay.server.closeAllConnections(); relay.server.close(); store.close();
+    if (resolve(home).startsWith(resolve(tmpdir()) + sep)) rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('pause cancels pending delivery, survives a Running event and skips muted output entirely', () => {
   const home = mkdtempSync(join(tmpdir(), 'aethralive-mute-'));

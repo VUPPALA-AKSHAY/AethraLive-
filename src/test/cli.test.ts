@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtempSync, readFileSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,209 @@ import { Store } from '../store.js';
 import { createRelay } from '../relay.js';
 import type { TelegramApi } from '../telegram.js';
 
-const cli = fileURLToPath(new URL('../cli.js', import.meta.url));
+const cli = process.env.AETHRALIVE_TEST_CLI || fileURLToPath(new URL('../cli.js', import.meta.url));
+
+test('standalone watcher and runtime switches leave the original laptop chats writable', { timeout: 75000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aethralive-lock-'));
+  const store = new Store(join(home, 'relay.sqlite'));
+  const sent: string[] = [];
+  const telegram: any[] = [];
+  const relay = createRelay(store, { async call(_method, data) {
+    telegram.push({ method: _method, ...data });
+    if (typeof data.text === 'string') sent.push(data.text);
+    return { message_id: sent.length };
+  } }, 'test_bot', undefined, false);
+  const pair = store.createPair('laptop');
+  store.pair(pair.token, '101', '101');
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  const url = 'http://127.0.0.1:' + (relay.server.address() as any).port;
+  const id = '12345678-1234-1234-1234-123456789abc';
+  const old = '87654321-1234-1234-1234-123456789abc';
+  const config = join(home, 'config.json');
+  writeFileSync(config, JSON.stringify({ relay: url, credential: pair.credential, device: 'dev', journal: 'journal',
+    agent: 'codex', session: old, sessions: { codex: old, antigravity: 'laptop' } }));
+  mkdirSync(join(home, 'sessions'));
+  writeFileSync(join(home, 'session_index.jsonl'), JSON.stringify({ id: old, thread_name: 'Launch video' }));
+  for (const thread of [id, old]) {
+    writeFileSync(join(home, 'sessions', thread + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: thread, cwd: home } }) + '\n');
+  }
+  const dir = join(home, 'npm/node_modules/@openai/codex/bin');
+  mkdirSync(dir, { recursive: true });
+  const launcher = join(dir, 'codex.js');
+  writeFileSync(launcher, '#!/usr/bin/env node\n' +
+    "if (process.argv.includes('--help')) console.log('--thread --message'); else require('node:fs').writeFileSync('queued', JSON.stringify(process.argv.slice(2)));",
+    { mode: 0o700 });
+  writeFileSync(join(home, 'acp'), `
+    const fs = require('node:fs');
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {method,id}=JSON.parse(line);
+      fs.appendFileSync('operations',method+'\\n');
+      const send = result => console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+      if(method==='initialize') send({protocolVersion:1,agentCapabilities:{loadSession:true,sessionCapabilities:{list:{},resume:{}}}});
+      if(method==='session/list') send({sessions:[{sessionId:'laptop',cwd:process.cwd()}]});
+      if(method==='session/new') send({sessionId:'separate'});
+      if(method==='session/load'||method==='session/resume') send({});
+    });
+  `);
+  const env = { ...process.env, CODEX_THREAD_ID: id, APPDATA: home, CODEX_HOME: home,
+    CODEX_PATH: process.platform === 'win32' ? undefined : launcher, AETHRALIVE_AGY_PATH: process.execPath };
+  const child = spawn(process.execPath, [cli, '--agent', 'codex', '--home', home], { cwd: home, windowsHide: true, env });
+  const exit = once(child, 'exit');
+  const send = (update_id: number, text: string) => relay.update({ update_id, message: {
+    chat: { id: 101, type: 'private' }, from: { id: 101 }, text,
+  } });
+  const selected = () => JSON.parse(readFileSync(config, 'utf8')).session;
+  try {
+    await until(() => sent.some(s => s.includes('Shared chat')), 'Codex panel');
+    assert.equal(selected(), id, 'host thread beats a stale saved conversation');
+    const picker = telegram.find(c => c.method === 'setMyCommands').commands;
+    assert.ok(picker.some((c: any) => c.command === 'model'));
+    await send(101, '/pause');
+    await until(() => sent.some(s => s.includes('Updates paused')), 'pause');
+    await send(102, '/continue');
+    await until(() => sent.some(s => s.includes('Updates resumed')), 'continue');
+    await send(103, '/menu');
+    const search = () => telegram.find(c => c.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === '/menu search');
+    await until(search, 'menu with search');
+    await relay.update({ update_id: 104, callback_query: { id: 'click', from: { id: 101 },
+      message: { message_id: 99, chat: { id: 101, type: 'private' } }, data: '/menu search' } });
+    const question = telegram.find(c => c.reply_markup?.force_reply);
+    assert.ok(question.reply_markup.input_field_placeholder);
+    await relay.update({ update_id: 105, message: { chat: { id: 101, type: 'private' }, from: { id: 101 },
+      text: 'launch', reply_to_message: { text: question.text, from: { is_bot: true } } } });
+    const hits = () => telegram.find(c => c.text?.includes('Search · launch'));
+    await until(hits, 'query results');
+    await send(106, hits().reply_markup.inline_keyboard[0][0].callback_data);
+    await until(() => selected() === old, 'search result selected');
+    await send(107, '/mo');
+    await until(() => sent.some(s => s.includes('Search · mo')), 'partial slash');
+    await send(108, '/continue ' + id);
+    await until(() => selected() === id, 'original chat restored');
+    assert.equal(existsSync(join(home, 'queued')), false);
+    const event = (payload: object) => JSON.stringify({ type: 'event_msg', payload }) + '\n';
+    appendFileSync(join(home, 'sessions', id + '.jsonl'), event({ type: 'task_started' }) +
+      event({ type: 'item_completed', thread_id: id, item: { type: 'CommandExecution', id: 'cmd1',
+        command: ['pwsh', '-Command', 'npm test'], aggregated_output: '42 tests passed', exit_code: 0 } }) +
+      event({ type: 'task_complete' }));
+    await until(() => sent.some(s => s.includes('Terminal') && s.includes('npm test') && s.includes('42 tests passed')), 'native shell card');
+    // Replay the burst reported in ISSUE.MD without waiting for individual
+    // responses. A duplicate update from Telegram must only be handled once.
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const destination = cycle === 0 ? old : id;
+      const offset = telegram.length;
+      const burst = ['/sessions', '/continue ' + destination, '/mo', '/menu', '/menu'];
+      for (const [i, text] of burst.entries()) await send(200 + 10 * cycle + i, text);
+      await send(204 + 10 * cycle, '/menu');
+      const menus = () => telegram.slice(offset).filter(c => c.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === '/menu search');
+      await until(() => menus().length >= 2, 'both menu taps after switch');
+      assert.equal(selected(), destination);
+      assert.ok(menus().every(m => m.text.includes(cycle === 0 ? 'Launch video' : id)));
+      assert.equal(telegram.slice(offset).filter(c => c.text?.includes('Search · mo')).length, 1);
+      assert.ok(!telegram.slice(offset).some(c => c.text?.includes('Reconnecting')));
+    }
+    assert.equal(existsSync(join(home, 'queued')), false);
+    await send(1, 'phone task');
+    await until(() => sent.some(s => s.includes('Queued in Codex')), 'queue accepted');
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'queued'), 'utf8')), ['queue', '--thread', id, '--message=phone task']);
+    await send(2, '/runtime antigravity confirm');
+    await until(() => sent.some(s => s.includes('Connected to Antigravity')), 'Antigravity switched');
+    assert.equal(selected(), 'separate');
+    await send(3, '/continue laptop');
+    await until(() => sent.some(s => s.includes('Cannot copy')), 'explicit desktop session refused');
+    assert.equal(selected(), 'separate');
+    assert.doesNotMatch(readFileSync(join(home, 'operations'), 'utf8'), /session\/(load|resume)/);
+    await send(4, '/runtime codex confirm');
+    await until(() => sent.some(s => s.includes('Connected to Codex')), 'Codex restored');
+    assert.equal(selected(), id);
+    await run(['stop', '--home', home]);
+    await exit;
+    assert.equal(child.exitCode, 0);
+  } finally {
+    if (child.exitCode === null) { child.kill(); await exit; }
+    relay.server.closeAllConnections(); relay.server.close(); store.close();
+    if (resolve(home).startsWith(resolve(tmpdir()) + sep)) rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity terminal and Telegram share one live ACP chat and serialize overlapping prompts', { timeout: 35000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aethralive-agy-'));
+  const store = new Store(join(home, 'relay.sqlite'));
+  const sent: string[] = [];
+  const relay = createRelay(store, { async call(_method, data) {
+    if (typeof data.text === 'string') sent.push(data.text);
+    return { message_id: sent.length };
+  } }, 'test_bot', undefined, false);
+  // Node stands in for the local agy binary and receives its usual 'acp' argument.
+  writeFileSync(join(home, 'acp'), `
+    const fs = require('node:fs');
+    let working = false;
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {method,params,id}=JSON.parse(line);
+      const send = data => console.log(JSON.stringify({jsonrpc:'2.0', ...data}));
+      if(method==='initialize') send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true,sessionCapabilities:{list:{},resume:{}}}}});
+      if(method==='session/list') send({id,result:{sessions:[{sessionId:'laptop',cwd:process.cwd()}]}});
+      if(method==='session/load'||method==='session/resume') {
+        fs.writeFileSync('stolen',method); send({id,result:{}});
+      }
+      if(method==='session/new') send({id,result:{sessionId:'shared-thread'}});
+      if(method==='session/prompt') {
+        const text = params.prompt[0].text;
+        fs.appendFileSync('requests', params.sessionId+' '+text+' '+working+'\\n');
+        working = true;
+        const complete = () => {
+          send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'reply to '+text}}}});
+          working = false;
+          send({id,result:{stopReason:'end_turn'}});
+        };
+        if(text==='laptop') {
+          const timer = setInterval(() => { if (fs.existsSync('release')) { clearInterval(timer); complete(); } }, 30);
+        } else complete();
+      }
+    });
+  `);
+  relay.server.listen(0, '127.0.0.1');
+  await once(relay.server, 'listening');
+  const url = 'http://127.0.0.1:' + (relay.server.address() as any).port;
+  const child = spawn(process.execPath, [cli, 'antigravity', '--home', home, '--relay', url], {
+    cwd: home, windowsHide: true, env: { ...process.env, AETHRALIVE_AGY_PATH: process.execPath },
+  });
+  let output = '';
+  child.stdout.on('data', data => { output += data; });
+  child.stderr.on('data', data => { output += data; });
+  const exited = once(child, 'exit');
+  const send = (id: number, text: string) => relay.update({ update_id: id, message: {
+    chat: { id: 101, type: 'private' }, from: { id: 101 }, text,
+  } });
+  try {
+    await until(() => output.includes('?start=') || child.exitCode !== null, 'terminal pairing');
+    const token = output.match(/start=([\w-]{43})/)?.[1];
+    assert.ok(token, 'missing terminal pairing link');
+    await send(1, '/start ' + token);
+    await until(() => output.includes('Shared Antigravity chat shared-thread'), 'terminal ready');
+    child.stdin.write('laptop\n');
+    await until(() => existsSync(join(home, 'requests')), 'laptop running');
+    await send(2, 'phone');
+    await until(() => sent.some(s => s.includes('Queued after')), 'Telegram message queued');
+    writeFileSync(join(home, 'release'), '');
+    await until(() => sent.some(s => s.includes('reply to phone')) && output.includes('reply to phone'), 'both surfaces received replies');
+    assert.ok(sent.some(s => s.includes('reply to laptop')) && output.includes('reply to laptop'));
+    await send(3, '/continue laptop');
+    await until(() => sent.some(s => s.includes('Cannot copy')), 'refused takeover from a session switch');
+    assert.equal(existsSync(join(home, 'stolen')), false);
+    child.stdin.write('still writable\n');
+    await until(() => output.includes('reply to still writable'), 'original laptop input still available');
+    assert.equal(readFileSync(join(home, 'requests'), 'utf8'), 'shared-thread laptop false\nshared-thread phone false\nshared-thread still writable false\n');
+    child.stdin.write('/exit\n');
+    await until(() => child.exitCode !== null, 'clean terminal exit');
+    await exited;
+    assert.equal(child.exitCode, 0);
+  } finally {
+    if (child.exitCode === null) { child.kill(); await exited; }
+    relay.server.closeAllConnections(); relay.server.close(); store.close();
+    if (resolve(home).startsWith(resolve(tmpdir()) + sep)) rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('paired Telegram user switches OpenCode to a local ACP agent and runs a discovered skill once', { timeout: 45000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'aethralive-acp-'));

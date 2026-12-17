@@ -1,9 +1,9 @@
-import { commandMenu, inlineKeyboard, replyMarkup, validPresence, type ControlId } from './catalog.js';
+import { commandMenu, disconnectedMenu, inlineKeyboard, openSearch, replyMarkup, searchMarkup, searchPrompt, validPresence, type ControlId, type Discovery } from './catalog.js';
 import { HttpError, secret, type Device, type Store } from './store.js';
 import type { TelegramApi } from './telegram.js';
 import { mcpStarting, mcpReconnecting, mcpParked, resumeWaiting, resumeCommand, mcpEnded } from './pairing.js';
 
-type Online = Device & { agent: string; controls: boolean; features: ControlId[]; seen: number };
+type Online = Device & Discovery & { agent: string; controls: boolean; features: ControlId[]; seen: number };
 type Job = { id: string; device: string; agent: string; created: number; text?: string; message?: number };
 
 /** Local polling/webhook relay. Keep prompt bodies in memory only. A claimed
@@ -12,6 +12,7 @@ export class LocalCommands {
   private online = new Map<string, Online>();
   private jobs = new Map<string, Job>();
   private menus = new Map<string, string>();
+  private updatingMenus = new Set<string>();
   constructor(private store: Store, private telegram: TelegramApi) {}
   mcpStatus(user: string) {
     const id = this.store.selectedMcp(user);
@@ -27,9 +28,9 @@ export class LocalCommands {
   }
   private devices(user: string) {
     const now = Date.now();
-    for (const [id, d] of this.online) if (now - d.seen > 20000) this.online.delete(id);
+    for (const [id, d] of this.online) if (now - d.seen > 120000) this.online.delete(id);
     for (const [id, job] of this.jobs) if (now - job.created > 600000) this.jobs.delete(id);
-    return [...this.online.values()].filter(d => d.user === user && d.chat === user &&
+    return [...this.online.values()].filter(d => now - d.seen <= 20000 && d.user === user && d.chat === user &&
       this.store.db.prepare('SELECT 1 FROM devices WHERE id=? AND revoked=0 AND (leaseUntil IS NULL OR leaseUntil>?)').get(d.id, now));
   }
   private parked(user: string) {
@@ -42,14 +43,26 @@ export class LocalCommands {
     if (!valid && this.parked(user)) return;
     return valid ? devices.find(d => d.id === id) : devices.length === 1 ? devices[0] : undefined;
   }
-  private async syncMenu(user: string, devices: Online[]) {
-    const features = this.selected(user, devices)?.features ?? [];
-    const key = features.join();
-    if (this.menus.get(user) === key) return;
-    this.menus.set(user, key);
+  private async syncMenu(user: string) {
+    // Telegram applies writes in completion order. Only one writer per chat
+    // may be in flight, and it must check the latest selection after each send.
+    if (this.updatingMenus.has(user)) return;
+    this.updatingMenus.add(user);
     try {
-      await this.telegram.call('setMyCommands', { scope: { type: 'chat', chat_id: user }, commands: commandMenu(features, false) });
+      for (;;) {
+        const target = this.selected(user, this.devices(user));
+        const commands = commandMenu(target?.features ?? [], false, target);
+        const key = JSON.stringify(commands);
+        if (this.menus.get(user) === key) return;
+        await this.telegram.call('setMyCommands', { scope: { type: 'chat', chat_id: user }, commands }, AbortSignal.timeout(5000));
+        this.menus.set(user, key);
+      }
     } catch { this.menus.delete(user); }
+    finally { this.updatingMenus.delete(user); }
+  }
+  private firstDelivery(user: string, updateId: number) {
+    return Boolean(this.store.db.prepare('INSERT OR IGNORE INTO receipts(device,operation,fingerprint) VALUES(?,?,?)')
+      .run('telegram:' + user, String(updateId), 'received').changes);
   }
   async enqueue(user: string, text: string, updateId: unknown, message?: number) {
     if (typeof updateId !== 'number' || !Number.isSafeInteger(updateId) || !text || text.length > 4000) return;
@@ -63,7 +76,7 @@ export class LocalCommands {
       const device = devices.find(d => d.id === text.slice(5).trim());
       if (!device) { await send('Choose an active laptop with /devices.'); return; }
       this.store.setSetting('device:' + user, device.id);
-      await this.syncMenu(user, devices);
+      void this.syncMenu(user);
       await send('Selected ' + device.name + ' · ' + device.agent);
       return;
     }
@@ -77,13 +90,21 @@ export class LocalCommands {
         return;
       }
     }
-    if (!d) { await send(this.mcpStatus(user) ?? (devices.length ? 'Choose a laptop with /devices.' : 'Start the watcher on your paired laptop.')); return; }
+    const previous = this.online.get(this.store.selectedMcp(user) ?? '');
+    if ((d || previous) && openSearch(text)) {
+      if (!this.firstDelivery(user, updateId)) return;
+      await this.telegram.call('sendMessage', { chat_id: user, text: searchPrompt, reply_markup: searchMarkup });
+      return;
+    }
+    if (!d) {
+      const menu = previous && disconnectedMenu(text, previous.features, false, previous);
+      await send(menu ?? this.mcpStatus(user) ?? (devices.length ? 'Choose a laptop with /devices.' : 'Start the watcher on your paired laptop.'));
+      return;
+    }
     if (text.startsWith('/') && !d.controls) { await send('This watcher does not support commands.'); return; }
     if ([...this.jobs.values()].filter(job => job.device === d.id && job.text).length >= 10) { await send('Queue full. Try again later.'); return; }
     // Record the update before returning so Telegram retries cannot run a task twice.
-    const saved = this.store.db.prepare('INSERT OR IGNORE INTO receipts(device,operation,fingerprint) VALUES(?,?,?)')
-      .run('telegram:' + user, String(updateId), 'received');
-    if (!saved.changes) return;
+    if (!this.firstDelivery(user, updateId)) return;
     const id = secret();
     this.jobs.set(id, { id, device: d.id, agent: d.agent, created: Date.now(), text, message });
   }
@@ -92,9 +113,10 @@ export class LocalCommands {
     if (body.epoch !== undefined && body.epoch < (this.store.epoch(device.id) ?? 0)) return {};
     this.store.renewLease(device.id);
     const features = (body.features ?? []).filter(id => id !== 'screen');
-    this.online.set(device.id, { ...device, agent: body.agent, controls: !!body.controls, features, seen: Date.now() });
-    const devices = this.devices(device.user);
-    if (body.features) void this.syncMenu(device.user, devices);
+    this.online.set(device.id, { ...device, agent: body.agent, controls: !!body.controls, features,
+      desktop: body.desktop, slash: body.slash, seen: Date.now() });
+    if (body.features && !this.updatingMenus.has(device.user)) void this.syncMenu(device.user);
+    else this.devices(device.user); // Also expire stale jobs while a menu update is in flight.
     if (body.heartbeatOnly) return {};
     const pending = this.store.db.prepare('SELECT resumeRequested FROM devices WHERE id=? AND handoffHash IS NOT NULL AND revoked=0 AND resumeRequested IS NOT NULL').get(device.id);
     if (pending) {

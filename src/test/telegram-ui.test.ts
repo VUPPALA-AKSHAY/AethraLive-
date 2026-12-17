@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { controls, inlineKeyboard, type ControlId } from '../catalog.js';
+import { commandMenu, controls, inlineKeyboard, validPresence, type ControlId } from '../catalog.js';
+import { CommandBrowser, discovery } from '../command-browser.js';
+import type { AgentAdapter } from '../adapter.js';
 import { AgentView, menuPage, panelCommand, panelMarkup, validPanel } from '../telegram-ui.js';
 import { activityDelivery, toolRole } from '../telegram-format.js';
 
@@ -8,6 +10,51 @@ const features = Object.keys(controls).filter(id => id !== 'continue') as Contro
 const context = { label: 'OpenCode', columns: 2, cards: true, paused: false, readOnly: false, features };
 const base = { session: 's', agent: 'OpenCode', id: 'turn' };
 const token = '123456789abcdef012345678';
+
+test('each desktop picker labels host shortcuts and each ACP picker exposes only valid live command names', () => {
+  for (const desktop of ['codex', 'claude', 'antigravity'] as const) {
+    const commands = commandMenu(['commands', 'status', 'pause'], true, { desktop });
+    assert.ok(commands.some(c => c.command === 'model' && /laptop/.test(c.description)));
+    assert.ok(commands.some(c => c.command === 'search'));
+    assert.equal(new Set(commands.map(c => c.command)).size, commands.length);
+    assert.ok(commands.every(c => /^[a-z0-9_]{1,32}$/.test(c.command)));
+  }
+  const adapter: AgentAdapter = {
+    label: 'ACP', async sessions() { return []; }, async *watch() {},
+    availableCommands: () => ['review', '$private', 'revoke', 'BAD!', 'new', 'lookup', 'review',
+      ...Array.from({ length: 110 }, (_, i) => 'cmd' + i)].map(name => ({ name, description: 'private description' })),
+  };
+  const extra = discovery(adapter);
+  assert.ok(validPresence({ controls: true, agent: 'claude', session: '1', features: ['commands'], ...extra }));
+  assert.doesNotMatch(JSON.stringify(extra), /private|revoke|BAD|new|lookup/);
+  const commands = commandMenu(['commands', 'models'], false, extra);
+  assert.equal(commands.length, 100);
+  assert.equal(commands.filter(c => c.command === 'review').length, 1);
+  assert.ok(commands.some(c => c.command === 'model'));
+});
+
+test('search handles slash prefixes, escaped labels, confirmations, long command names and stale results', async () => {
+  const name = 'an-agent-command-' + 'x'.repeat(100);
+  const adapter: AgentAdapter = { label: 'ACP', async sessions() { return []; }, async *watch() {},
+    availableCommands: () => [{ name, description: 'project checks' }] };
+  const view = new AgentView().render(context);
+  const browser = new CommandBrowser();
+  const resolve = (s: string, b = browser) => b.resolve(s, adapter, view, new AbortController().signal);
+  assert.equal(await resolve('/model'), '/models');
+  assert.equal(await resolve('/'), '/menu');
+  const prefix = await resolve('/mo');
+  assert.ok(typeof prefix !== 'string' && prefix.buttons?.[0][0].text.startsWith('/models'));
+  const none = await resolve('/menu <nothing>');
+  assert.ok(typeof none !== 'string' && none.text.includes('&lt;nothing&gt;') && none.text.includes('No matches'));
+  for (const [term, result] of [['checks', '/describe ' + name], ['stop', '/confirm stop']]) {
+    const page = await resolve('/search ' + term);
+    assert.ok(typeof page !== 'string' && page.buttons && inlineKeyboard(page.buttons));
+    const button = page.buttons[0][0].data;
+    assert.equal(await resolve(button), result);
+    const expired = await resolve(button, new CommandBrowser());
+    assert.ok(typeof expired !== 'string' && expired.text.includes('expired'));
+  }
+});
 
 test('the same panel adapts to activity, projects no file or tool arguments, and requires stop confirmation', () => {
   const view = new AgentView();

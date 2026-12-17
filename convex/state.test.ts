@@ -15,6 +15,99 @@ const makeInitData = (token: string, userId: number, authDate = Math.floor(Date.
 
 const modules = import.meta.glob("./**/*.ts");
 
+test('a delayed command picker registration cannot override the newer chat', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  process.env.TELEGRAM_BOT_TOKEN = 'test-token';
+  let signalEntered!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  let visible = '';
+  vi.stubGlobal('fetch', async (_url: string, init: any) => {
+    const names = JSON.parse(init.body).commands.map((c: any) => c.command);
+    if (names.includes('alpha')) { signalEntered(); await delayed; }
+    visible = names.includes('beta') ? 'beta' : 'alpha';
+    return Response.json({ ok: true });
+  });
+  const cred = 'v'.repeat(43);
+  const credentialHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cred))).toString('hex');
+  await t.mutation(internal.state.createPair, { tokenHash: 't', pollHash: 'p', credentialHash, name: 'Laptop', expires: now + 10000 });
+  await t.mutation(internal.state.consumePair, { tokenHash: 't', chat: '1', user: '1', now });
+  const poll = (session: string) => t.fetch('/commands/poll', { method: 'POST', headers: { authorization: 'Bearer ' + cred },
+    body: JSON.stringify({ agent: 'codex', session, controls: true, features: ['commands'], slash: [session], heartbeatOnly: true }) });
+  const first = poll('alpha');
+  await entered;
+  try { await poll('beta'); } finally { release(); }
+  await first;
+  await poll('beta');
+  expect(visible).toBe('beta');
+});
+
+test('a missed MCP heartbeat keeps menu discovery available without queuing tasks, then resumes on the same chat', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  await t.mutation(internal.state.limitedPair, { name: 'Codex', tokenHash: 'c', pollHash: 'p', credentialHash: 'secret',
+    mcp: true, now, expires: now + 600000 });
+  await t.mutation(internal.state.consumePairUpdate, { tokenHash: 'c', chat: '3', user: '3', now, updateId: 1 });
+  const command = (updateId: number, text: string) => t.mutation(internal.state.telegramCommand, {
+    updateId, now: now + 22000, text, user: '3', chat: '3',
+  });
+  const poll = (elapsed: number, heartbeatOnly = true) => t.mutation(internal.state.takeCommand, {
+    credentialHash: 'secret', agent: 'codex', desktop: 'codex', session: 'selected', features: ['commands','sessions','pause'],
+    controls: true, heartbeatOnly, now: now + elapsed,
+  });
+  await poll(1);
+  expect(await command(2, '/menu')).toMatch(/Last known commands[\s\S]*\/model/);
+  expect(await command(3, '/search mo')).toContain('/model');
+  expect(await command(4, 'should never execute')).toContain('not queued');
+  expect(await command(5, '/mo')).toContain('/model');
+  expect(await command(6, '/menu 2')).toContain('/sessions');
+  expect(await t.run(ctx => ctx.db.query('commands').collect())).toHaveLength(0);
+  expect(await poll(22000)).toMatchObject({ menuUser: '3' });
+  expect(await command(7, '/menu')).toContain('queued');
+  expect(await poll(22001, false)).toMatchObject({ text: '/menu' });
+  expect(await poll(22002, false)).not.toHaveProperty('text');
+  expect(await t.query(internal.state.viewerDevice, { user: '3' })).toMatchObject({ session: 'selected' });
+});
+
+test('private slash discovery retries failed registration, refreshes on ACP changes and confines search replies', async () => {
+  const t = convexTest(schema, modules), now = Date.now();
+  process.env.TELEGRAM_BOT_TOKEN = 'test-token';
+  process.env.TELEGRAM_WEBHOOK_SECRET = 'webhook-secret';
+  const sent: any[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: any) => {
+    sent.push({ method: url.split('/').at(-1), ...JSON.parse(init.body) });
+    return Response.json({ ok: sent.length > 1 });
+  });
+  const cred = 'x'.repeat(43);
+  const credentialHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cred))).toString('hex');
+  await t.mutation(internal.state.createPair, { tokenHash: 't', pollHash: 'p', credentialHash, name: 'Laptop', expires: now + 10000 });
+  await t.mutation(internal.state.consumePair, { tokenHash: 't', chat: '1', user: '1', now });
+  const poll = (slash: string[]) => t.fetch('/commands/poll', { method: 'POST', headers: { authorization: 'Bearer ' + cred },
+    body: JSON.stringify({ agent: 'antigravity', session: 's', controls: true, features: ['commands','models'], slash }) });
+  expect((await poll(['bad name'])).status).toBe(400);
+  expect((await poll(['revoke'])).status).toBe(400);
+  await poll(['plan']);
+  const device = (await t.query(internal.state.viewerDevice, { user: '1' }))!;
+  expect(device.menuRetryAt).toBeGreaterThan(now);
+  await t.mutation(internal.state.retryMenu, { device: device._id, at: now });
+  await poll(['plan']);
+  await poll(['plan']);
+  await poll(['review']);
+  expect(sent.map(c => c.method)).toEqual(Array(3).fill('setMyCommands'));
+  expect(sent.at(-1).scope).toEqual({ type: 'chat', chat_id: '1' });
+  expect(sent.at(-1).commands.map((c: any) => c.command)).toContain('review');
+  expect(sent.at(-1).commands.map((c: any) => c.command)).not.toContain('plan');
+  const send = (update_id: number, text: string, reply_to_message?: object) => t.fetch('/telegram/webhook', {
+    method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'webhook-secret' },
+    body: JSON.stringify({ update_id, message: { chat: { type: 'private', id: 1 }, from: { id: 1 }, text, reply_to_message } }),
+  });
+  await send(1, '/search');
+  expect(sent.at(-1).reply_markup.force_reply).toBe(true);
+  await send(2, '/revoke', { from: { is_bot: true }, text: sent.at(-1).text });
+  expect(await (await poll(['review'])).json()).toMatchObject({ text: '/search /revoke' });
+  await send(3, 'ordinary task');
+  expect(await (await poll(['review'])).json()).toMatchObject({ text: 'ordinary task' });
+});
+
 test('MCP links cancel atomically and only live MCP devices can extend their leases', async () => {
   const t = convexTest(schema, modules), now = Date.now();
   process.env.TELEGRAM_BOT_USERNAME = 'test_bot';

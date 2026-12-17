@@ -3,12 +3,12 @@ import { htmlEscape, toolRole } from './telegram-format.js';
 import type { Activity } from './activity.js';
 
 export type AgentDetails = {
-  model?: string; selectedSkill?: string; commands?: number; skills?: number; pending?: number;
+  model?: string; chatName?: string; selectedSkill?: string; commands?: number; skills?: number; pending?: number;
 };
 type Phase = 'Ready' | 'Working' | 'Review permission' | 'Question' | 'Completed' | 'Stopped' | 'Failed' | 'Reconnecting';
 type Context = {
   label: string; project?: string; features: ControlId[]; readOnly: boolean; paused: boolean;
-  busy?: boolean; mode?: 'copy' | 'new' | 'shared'; details?: AgentDetails;
+  connectionHint?: string; busy?: boolean; mode?: 'copy' | 'new' | 'shared'; details?: AgentDetails;
   columns: number; cards: boolean;
 };
 const shortcuts = ['sessions', 'skills', 'commands', 'models', 'permissions', 'questions', 'stop', 'pause',
@@ -21,6 +21,7 @@ const buttonLabel = (id: ControlId) => id === 'permissions' ? 'Review access'
   : id === 'questions' ? 'View questions' : id === 'diff' ? 'Review changes' : controls[id];
 const command = (id: ControlId) => ['stop', 'new', 'compact'].includes(id) ? '/confirm ' + id
   : id === 'screen' ? '/screen status' : '/' + id;
+export { command as controlCommand };
 const rows = (items: TelegramButton[], columns: number) =>
   Array.from({ length: Math.ceil(items.length / columns) }, (_, i) => items.slice(i * columns, (i + 1) * columns));
 
@@ -50,12 +51,14 @@ export class AgentView {
   private tools = new Map<string, string>();
   private question?: string;
   private edited = false;
+  private thinking = false;
   private turn = 0;
 
   observe(a: Activity) {
     if (a.root === false) return;
+    this.thinking = a.kind === 'status' && a.state === 'Thinking';
     if (a.kind === 'status') {
-      if (a.state === 'Running' || a.state === 'Retrying') {
+      if (a.state === 'Running' || a.state === 'Retrying' || this.thinking) {
         if (!['Working', 'Review permission', 'Question'].includes(this.phase)) {
           this.edited = false;
           this.turn++;
@@ -74,6 +77,7 @@ export class AgentView {
       if (['Completed', 'Failed', 'Cancelled'].includes(a.state ?? '')) {
         this.tools.delete(a.id);
         if (a.id === this.question) this.question = undefined;
+        if (['Completed', 'Failed', 'Stopped'].includes(this.phase)) return;
       } else {
         if (this.tools.size >= 64) this.tools.delete(this.tools.keys().next().value!);
         this.tools.set(a.id, role);
@@ -87,11 +91,12 @@ export class AgentView {
     const available = new Set(ctx.readOnly ? ctx.features.filter(id => ['sessions', 'pause', 'continue'].includes(id)) : ctx.features);
     const info = ctx.details ?? {};
     const waiting = info.pending === undefined ? this.phase === 'Review permission' : info.pending > 0;
-    const phase = ctx.paused ? 'Paused' : ctx.readOnly ? 'Read only' : waiting ? 'Review permission'
+    const phase = ctx.paused ? 'Paused' : ctx.connectionHint ? 'Reconnecting' : ctx.readOnly ? 'Read only' : waiting ? 'Review permission'
       : this.question && available.has('questions') ? 'Question'
       : this.phase === 'Review permission' || this.phase === 'Question' ? (ctx.busy ? 'Working' : 'Ready') : this.phase;
     const tools = [...this.tools.values()];
-    const state = phase === 'Working' && tools.length ? tools.length === 1 ? tools[0] : tools.length + ' tools running' : phase;
+    const state = phase === 'Working' && tools.length ? tools.length === 1 ? tools[0] : tools.length + ' tools running'
+      : phase === 'Working' && this.thinking ? 'Thinking' : phase;
     const priority: Shortcut[] = [];
     let hint: string;
     if (ctx.paused) {
@@ -117,13 +122,13 @@ export class AgentView {
         : phase === 'Ready' ? 'Ready for your task.' : 'Send a follow-up or choose a control.';
     }
     const actions = [...new Set(priority)].filter(id => available.has(id)).slice(0, 4);
-    const mode = ctx.mode === 'copy' ? 'Telegram is using a copy of the chat. Your laptop chat stays separate.'
+    const mode = ctx.connectionHint ? '' : ctx.mode === 'copy' ? 'Telegram is using a copy of the chat. Your laptop chat stays separate.'
       : ctx.mode === 'new' ? 'Telegram is using a new chat in this project without earlier messages.'
-      : ctx.mode === 'shared' ? 'Shared chat' : '';
+      : ctx.mode === 'shared' ? 'Shared chat' + (!ctx.paused && info.chatName ? ' · ' + short(info.chatName) : '') : '';
     const line = [ctx.project && short(ctx.project), !ctx.paused && info.model && short(info.model),
       !ctx.paused && info.skills ? info.skills + (info.skills === 1 ? ' skill' : ' skills') : '',
       !ctx.paused && info.commands ? info.commands + (info.commands === 1 ? ' command' : ' commands') : ''].filter(Boolean).join(' · ');
-    const text = [short(ctx.label) + ' · ' + state, line, mode, hint,
+    const text = [short(ctx.label) + ' · ' + state, line, mode, ctx.connectionHint ?? hint,
       !ctx.paused && info.selectedSkill ? 'Next task · ' + short(info.selectedSkill) + '  /unskill' : ''].filter(Boolean).join('\n');
     const columns = ctx.columns === 1 ? 1 as const : 2 as const;
     const ordered = [...new Set<ControlId>([...actions, ...available])];
@@ -137,7 +142,8 @@ export function menuPage(view: View, requested: number) {
   const count = Math.max(1, Math.ceil(view.ordered.length / 10));
   const page = Math.max(1, Math.min(requested || 1, count));
   const items = view.ordered.slice((page - 1) * 10, page * 10);
-  const buttons = rows(items.map(id => ({ text: buttonLabel(id), data: command(id) })), view.columns);
+  const buttons = [[{ text: 'Search commands and chats', data: '/menu search' }],
+    ...rows(items.map(id => ({ text: buttonLabel(id), data: command(id) })), view.columns)];
   if (count > 1) buttons.push([...(page > 1 ? [{ text: 'Previous', data: '/menu ' + (page - 1) }] : []),
     ...(page < count ? [{ text: 'More controls', data: '/menu ' + (page + 1) }] : [])]);
   return { text: panelText(view.text, view.cards) + (count > 1 ? '\nControls ' + page + ' of ' + count : ''), buttons };

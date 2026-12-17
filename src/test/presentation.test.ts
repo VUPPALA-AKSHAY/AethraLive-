@@ -9,6 +9,7 @@ import { LiveQueue } from '../lifecycle.js';
 import { Store } from '../store.js';
 import { createRelay } from '../relay.js';
 import { codexActivity, logAdapter } from '../agents.js';
+import { AgentView } from '../telegram-ui.js';
 
 function fixture() {
   const path = mkdtempSync(join(tmpdir(), 'aethralive-live-'));
@@ -39,6 +40,50 @@ test('tool start, input and output update one expandable tool card', () => {
   assert.equal((start.actions[0] as any).key, (output.actions[0] as any).key);
   assert.match((output.actions[0] as any).title, /Read · Completed/);
   assert.match((output.actions[0] as any).text, /src\/main.ts[\s\S]*actual file contents/);
+});
+
+test('Codex can report a terminal result after task_complete without reopening the run or bypassing stop', async () => {
+  const f = fixture(), store = new Store(':memory:');
+  try {
+    const pair = store.createPair('test');
+    store.pair(pair.token, '101', '101');
+    const device = store.authenticate(pair.credential);
+    const sent: string[] = [];
+    const relay = createRelay(store, { async call(_method, data) {
+      if (typeof data.text === 'string') sent.push(data.text);
+      return { message_id: sent.length };
+    } }, 'bot', undefined, false);
+    const journal = new Journal(f.path), live = new LiveQueue(journal, 'root'), view = new AgentView();
+    const emit = (type: string, id = 'one') => {
+      const activity = codexActivity({ type: 'event_msg', payload: { type,
+        item: { id, type: 'CommandExecution', command: ['bash', '-lc', 'npm test'], aggregated_output: id, exit_code: 1 },
+      } }, 'root')!;
+      view.observe(activity);
+      live.receive({ type: 'activity', activity });
+    };
+    emit('task_started'); emit('task_complete'); emit('item_completed', 'late result');
+    await journal.drain(async a => relay.deliver(device, a));
+    assert.ok(sent.some(s => /Terminal · Failed[\s\S]*npm test[\s\S]*late result/.test(s)));
+    assert.match(view.render({ label: 'Codex', features: [], columns: 2, cards: true, readOnly: false, paused: false }).text, /Completed/);
+    emit('turn_aborted'); emit('task_complete'); emit('item_completed', 'after stop');
+    await journal.drain(async a => relay.deliver(device, a));
+    live.setPaused(true); emit('item_completed', 'during pause');
+    await journal.drain(async a => relay.deliver(device, a));
+    assert.doesNotMatch(sent.join('\n'), /after stop|during pause/);
+  } finally { store.close(); f.cleanup(); }
+});
+
+test('shell failures and native patch and search events have visible outcomes', () => {
+  const native = (payload: object) => codexActivity({ type: 'event_msg', payload }, 'root');
+  assert.equal(native({ type: 'exec_command_end', stdout: '', stderr: 'error', exit_code: 1 })?.text, 'error');
+  assert.equal(native({ type: 'patch_apply_end', success: true, changes: { 'README.md': { diff: 'private' } } })?.input, 'README.md');
+  assert.equal(native({ type: 'web_search_end', query: 'docs' })?.input, 'docs');
+  const failed = codexActivity({ type: 'response_item', payload: { type: 'function_call_output',
+    output: JSON.stringify({ output: 'test failed', metadata: { exit_code: 1 } }) } }, 'root');
+  assert.equal(failed?.state, 'Failed');
+  const end = render(event('session.shell.ended', { shell: { command: 'npm test', exit: 1, status: 'exited' },
+    output: { output: 'test failed' } }), 1, {});
+  assert.match((end.actions[0] as any).title, /Failed/);
 });
 
 test('interruption clears pending delivery, suppresses late actions, and next run resumes without re-pairing', async () => {
@@ -119,6 +164,31 @@ test('Codex native records map into the same UI without encrypted reasoning or d
   assert.equal(codexActivity({ type: 'response_item', payload: { type: 'reasoning', encrypted_content: 'private' } }, 'session'), undefined);
   assert.equal(codexActivity({ type: 'event_msg', payload: { type: 'agent_message', message: 'duplicate' } }, 'session'), undefined);
   assert.equal(codexActivity({ type: 'event_msg', payload: { type: 'turn_aborted' } }, 'session')!.state, 'Stopped');
+});
+
+test('Codex native cards retain public summaries and tool output, and exclude private fields', () => {
+  const item = (item: object, type = 'item_completed') => codexActivity({ type: 'event_msg', payload: {
+    type, thread_id: 'chat', item: { id: 'one', ...item },
+  } }, 'chat')!;
+  const thought = item({ type: 'Reasoning', summary_text: ['Public summary'], raw_content: ['private'] });
+  assert.equal(thought.text, 'Public summary');
+  const thinking = item({ type: 'Reasoning', raw_content: ['private'] });
+  assert.equal(thinking.state, 'Thinking');
+  const tool = item({ type: 'McpToolCall', server: 'tracker', tool: 'find', arguments: { private: 'private' },
+    result: { content: [{ type: 'text', text: 'one result' }, { type: 'image', data: 'private' }] } });
+  assert.match(tool.title!, /tracker.*find/);
+  assert.equal(tool.text, 'one result');
+  const change = item({ type: 'FileChange', changes: { 'src/app.ts': { diff: 'private' } } });
+  assert.equal(change.input, 'src/app.ts');
+  assert.doesNotMatch(JSON.stringify([thought, thinking, tool, change]), /private/);
+  const start = item({ type: 'CommandExecution', command: ['bash', '-lc', 'npm test'] }, 'item_started');
+  const end = item({ type: 'CommandExecution', aggregated_output: 'error', exit_code: 1 });
+  assert.equal(start.input, 'npm test');
+  assert.equal(start.state, 'Running');
+  assert.equal(end.state, 'Failed');
+  assert.equal(start.id, end.id);
+  assert.equal(codexActivity({ type: 'event_msg', payload: { type: 'item_completed', thread_id: 'other',
+    item: { type: 'CommandExecution', id: 'one' } } }, 'chat'), undefined);
 });
 
 test('external adapter tails new complete JSONL records and preserves partial Unicode writes', async () => {

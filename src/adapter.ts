@@ -9,17 +9,23 @@ import { projectPath } from './lifecycle.js';
 
 export interface AgentAdapter {
   label: string;
+  desktop?: import('./catalog.js').Desktop;
+  availableCommands?(): readonly { name: string; description: string; skill?: boolean }[];
   features?(): ControlId[];
   details?(): import('./telegram-ui.js').AgentDetails;
-  select?(session: string): Promise<void>;
-  selectForTelegram?(session: string, allowNew: boolean): Promise<string>;
-  readonly telegramMode?: 'copy' | 'new';
+  /** Return the effective ID if the agent needs an independent conversation. */
+  select?(session: string, allowNew?: boolean): Promise<string | void>;
+  readonly telegramMode?: 'shared' | 'copy' | 'new';
   create?(): Promise<string>;
+  onPause?(): void;
+  connectionHint?(): string | undefined;
   close?(): void;
   busy?(): boolean;
   readonly disconnected?: AbortSignal;
   sessions(signal?: AbortSignal): Promise<{ id: string; name: string; parent?: string; directory?: string; updated?: number }[]>;
   watch(session: string, signal: AbortSignal, onReady?: () => void): AsyncIterable<RawEvent>;
+  /** Serial agents can buffer Telegram follow-ups without blocking approval polling. */
+  enqueue?(session: string, text: string, signal: AbortSignal): Promise<number>;
   prompt?(session: string, text: string, signal: AbortSignal): Promise<void>;
   control?(session: string, command: string, signal: AbortSignal): Promise<ControlResult>;
 }

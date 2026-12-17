@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, on } from 'node:events';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +33,11 @@ export const launchers = {
     return spec;
   },
   claude: () => bundled(runtimeCatalog.claude.label, 'claude-agent-acp'),
-  antigravity: () => ({ label: runtimeCatalog.antigravity.label, command: process.env.AETHRALIVE_AGY_PATH || 'agy', args: ['acp'] }),
+  antigravity(): Launch {
+    const installed = join(homedir(), '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
+    const command = process.env.AETHRALIVE_AGY_PATH || (existsSync(installed) ? installed : 'agy');
+    return { label: runtimeCatalog.antigravity.label, command, args: ['acp'] };
+  },
   acp(): Launch {
     let argv: unknown;
     try { argv = JSON.parse(process.env.AETHRALIVE_ACP_COMMAND || 'null'); } catch {}
@@ -72,18 +77,21 @@ const deadline = (signal?: AbortSignal) => ({
 type Session = Awaited<ReturnType<AgentAdapter['sessions']>>[number];
 type Snapshot = { commands: acp.AvailableCommand[]; options: acp.SessionConfigOption[] };
 
-/** One ACP connection, scoped to the launch directory. Session loads may replay
- * a transcript. Only publish output belonging to a turn started here. */
+/** One ACP connection, scoped to the launch directory. The adapter only writes
+ * to conversations it created. Never load or resume a listed laptop session. */
 export class AcpAdapter implements AgentAdapter {
   private readonly connection: acp.ClientConnection;
   private readonly events = new EventEmitter();
   private readonly chats = new Map<string, Session>();
   private readonly snapshots = new Map<string, Snapshot>();
-  private readonly loaded = new Set<string>();
   private readonly created = new Map<string, 'copy' | 'new'>();
   private caps: acp.AgentCapabilities = {};
   private running?: string;
+  private readonly queued: string[] = [];
+  private stopping = false;
   private block = '';
+  private thinking = false;
+  private readonly toolCards = new Map<string, { title?: string; input?: string; text?: string; state: string; execute: boolean }>();
   private active = '';
   private readonly ui = new AcpControls(this);
   private closed = false;
@@ -105,6 +113,10 @@ export class AcpAdapter implements AgentAdapter {
   get canFork() { return !!this.caps.sessionCapabilities?.fork; }
   busy() { return !!this.running; }
   features() { return this.ui.features(); }
+  availableCommands() {
+    return this.snapshot.commands.map(c => ({ name: c.name, description: c.description,
+      skill: c.name.startsWith('$') || c._meta?.kind === 'skill' }));
+  }
   details() { return this.ui.details(); }
   control(id: string, input: string, signal: AbortSignal) {
     if (id !== this.active || signal.aborted) throw new Error('Session changed. Open /menu again.');
@@ -117,7 +129,7 @@ export class AcpAdapter implements AgentAdapter {
   async initialize(signal?: AbortSignal) {
     try {
       const info = await this.agent.request('initialize', {
-        protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'aethralive', version: '0.4.0' },
+        protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'aethralive', version: '0.4.3' },
       }, deadline(signal));
       if (info.protocolVersion !== 1) throw new Error();
       this.caps = info.agentCapabilities ?? {};
@@ -137,7 +149,7 @@ export class AcpAdapter implements AgentAdapter {
         }
         cursor = result.nextCursor || undefined;
       } while (cursor);
-      for (const id of this.chats.keys()) if (!seen.has(id) && !this.loaded.has(id)) this.chats.delete(id);
+      for (const id of this.chats.keys()) if (!seen.has(id) && !this.created.has(id)) this.chats.delete(id);
     }
     return [...this.chats.values()].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
   }
@@ -155,13 +167,12 @@ export class AcpAdapter implements AgentAdapter {
     if (!id || id.length > 200 || this.chats.has(id)) throw new Error('Agent did not return a separate session.');
     this.created.set(id, source !== undefined ? 'copy' : 'new');
     this.chats.set(id, { id, name: source !== undefined ? 'Fork' : 'New chat', directory: this.cwd, updated: Date.now() });
-    this.loaded.add(id);
     if (info.configOptions) this.state(id).options = info.configOptions;
     return id;
   }
   /** Loading a desktop session can transfer its ownership even when the
    * request succeeds. Only activate chats created by this ACP connection. */
-  async selectForTelegram(id: string, allowNew: boolean) {
+  async select(id: string, allowNew = false) {
     if (this.running) throw new Error('Wait for this run to finish or use /stop.');
     if (!this.chats.has(id)) throw new Error('Session unavailable. Refresh /sessions.');
     if (!this.created.has(id)) {
@@ -173,29 +184,9 @@ export class AcpAdapter implements AgentAdapter {
         id = await this.create();
       }
     }
-    // createFrom records the new id as loaded. No load/resume of the source.
-    await this.select(id);
-    return id;
-  }
-  async select(id: string) {
-    if (this.running) throw new Error('Wait for this run to finish or use /stop.');
-    if (!this.chats.has(id)) throw new Error('Session unavailable. Refresh /sessions.');
-    if (!this.loaded.has(id)) {
-      const args = { sessionId: id, cwd: this.cwd, mcpServers: [] };
-      const info = await (this.caps.sessionCapabilities?.resume
-        ? this.agent.request<acp.ResumeSessionResponse, acp.ResumeSessionRequest>('session/resume', args, deadline())
-        : this.agent.request<acp.LoadSessionResponse, acp.LoadSessionRequest>('session/load', args, deadline())
-      ).catch(error => {
-        if (/in use by another|already in use|session is locked/i.test(String(error))) {
-          throw new Error('That chat is open in another client. Close it there or choose another chat with /sessions. On startup, use --select-session or --new.');
-        }
-        throw new Error('Cannot resume this chat. Check your local sign-in and choose another session.');
-      });
-      if (info?.configOptions) this.state(id).options = info.configOptions;
-      this.loaded.add(id);
-    }
     this.active = id;
     this.ui.reset();
+    return id;
   }
   async setModel(configId: string, value: string) {
     const result = await this.agent.request('session/set_config_option', { sessionId: this.active, configId, value }, deadline());
@@ -214,7 +205,8 @@ export class AcpAdapter implements AgentAdapter {
   status(state: string, text?: string) { this.emit({ kind: 'status', id: this.running ?? 'session', state, text }); }
   private update({ sessionId, update: u }: acp.SessionNotification) {
     if (u.sessionUpdate === 'available_commands_update') {
-      this.state(sessionId).commands = u.availableCommands.filter(c => c.name && !/[\s/\x00-\x1f]/.test(c.name));
+      this.state(sessionId).commands = u.availableCommands.map(c => ({ ...c, name: c.name.replace(/^\//, '') }))
+        .filter(c => c.name && !/[\s/\x00-\x1f]/.test(c.name));
       return;
     }
     if (u.sessionUpdate === 'config_option_update') { this.state(sessionId).options = u.configOptions; return; }
@@ -224,26 +216,65 @@ export class AcpAdapter implements AgentAdapter {
       return;
     }
     if (sessionId !== this.active || !this.running) return;
+    if (u.sessionUpdate === 'agent_thought_chunk') {
+      // Providers disagree on whether these chunks are private. Show the
+      // activity once per burst, without forwarding any raw thinking.
+      if (!this.thinking) this.status('Thinking');
+      this.thinking = true;
+      return;
+    }
+    if (this.thinking) { this.thinking = false; this.status('Running'); }
     if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') {
       this.block ||= randomUUID();
       this.emit({ kind: 'text', id: this.running + ':' + (u.messageId || this.block), phase: 'delta', text: u.content.text });
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
       this.block = '';
-      const text = u.content?.map(c => c.type === 'content' && c.content.type === 'text' ? c.content.text :
+      const previous = this.toolCards.get(u.toolCallId);
+      const content = u.content?.map(c => c.type === 'content' && c.content.type === 'text' ? c.content.text :
         c.type === 'diff' ? [c.path, c.newText].join('\n') : '').filter(Boolean).join('\n');
-      const state = u.status === 'completed' ? 'Completed' : u.status === 'failed' ? 'Failed' : 'Running';
-      // ACP updates often omit the name. Preserve the original card title.
-      const name = u.name || u.kind;
-      this.emit({ kind: 'tool', id: this.running + ':' + u.toolCallId, title: name?.slice(0, 100), input: u.title || undefined, state, text });
+      // ACP updates are patches. A status-only completion must preserve the
+      // command and its last visible output. Never serialize the raw envelopes.
+      const state = u.status === 'completed' ? 'Completed' : u.status === 'failed' ? 'Failed'
+        : u.status ? 'Running' : previous?.state ?? 'Running';
+      const title = (u.name || previous?.title || u.kind || u.title)?.slice(0, 100);
+      const execute = !!previous?.execute || u.kind === 'execute' || /^(bash|shell|powershell|terminal|exec_command)$/i.test(title ?? '');
+      const raw = execute && u.rawInput && typeof u.rawInput === 'object' ? u.rawInput as Record<string, unknown> : {};
+      const cmd = raw.command ?? raw.cmd;
+      const command = typeof cmd === 'string' ? cmd : Array.isArray(cmd) && cmd.every(s => typeof s === 'string') ? cmd.join(' ') : '';
+      const output = execute && u.rawOutput && typeof u.rawOutput === 'object' ? u.rawOutput as Record<string, unknown> : {};
+      const terminal = [output.stdout, output.stderr].filter(s => typeof s === 'string').join('\n') ||
+        (typeof output.output === 'string' ? output.output : '');
+      const input = command || u.locations?.map(l => l.path).join('\n') || previous?.input || u.title || undefined;
+      const text = content || terminal || previous?.text;
+      if (previous && previous.state === state && previous.title === title && previous.text === text && previous.input === input) return;
+      this.toolCards.set(u.toolCallId, { title, input, state, text, execute });
+      this.emit({ kind: 'tool', id: this.running + ':' + u.toolCallId, title, input, state, text });
     } else if (u.sessionUpdate === 'notice') {
       this.emit({ kind: 'notice', id: randomUUID(), title: u.title, text: u.description ?? undefined });
     }
   }
+  async enqueue(id: string, text: string, signal: AbortSignal) {
+    if (!this.running) {
+      await this.prompt(id, text, signal);
+      return 0;
+    }
+    if (this.closed || this.disconnected.aborted || signal.aborted || !id || id !== this.active) throw new Error('Session unavailable. Check /status.');
+    if (this.stopping) throw new Error('Stopping this run. Wait for /status to show idle before sending a new message.');
+    if (this.queued.length >= 10) throw new Error('The agent queue is full. Wait for the current run to finish.');
+    // Capture one-shot command/skill selection when the user sends the message.
+    this.queued.push(this.ui.prepare(text));
+    return this.queued.length;
+  }
   async prompt(id: string, text: string, signal?: AbortSignal) {
-    if (signal?.aborted || id !== this.active || !id || this.disconnected.aborted) throw new Error('Session unavailable. Check /status.');
+    if (this.closed || signal?.aborted || id !== this.active || !id || this.disconnected.aborted) throw new Error('Session unavailable. Check /status.');
     if (this.running) throw new Error('A run is active. Wait for it to finish or use /stop, then resend.');
-    const input = this.ui.prepare(text);
+    this.startTurn(this.ui.prepare(text), signal);
+  }
+  private startTurn(input: string, signal?: AbortSignal) {
+    this.toolCards.clear();
+    const id = this.active;
     this.running = randomUUID();
+    this.thinking = false;
     this.block = '';
     this.status('Running');
     // ACP responds only when the turn ends. Keep polling for /stop and approvals.
@@ -253,17 +284,32 @@ export class AcpAdapter implements AgentAdapter {
         else if (stopReason === 'cancelled') this.status('Stopped');
         else this.status('Failed', 'Agent stopped: ' + stopReason);
       }, () => this.status('Failed', this.label + ' could not finish this task. Check the local agent and sign-in.'))
-      .finally(() => { this.running = undefined; this.ui.clearRequests(); });
+      .finally(() => {
+        this.toolCards.clear();
+        this.running = undefined;
+        this.stopping = false;
+        this.ui.clearRequests();
+        if (this.closed || this.disconnected.aborted || signal?.aborted || id !== this.active) {
+          this.queued.length = 0;
+          return;
+        }
+        const next = this.queued.shift();
+        if (next !== undefined) this.startTurn(next, signal);
+      });
   }
   async stop() {
     if (this.running) {
-      await this.agent.notify('session/cancel', { sessionId: this.active });
+      this.stopping = true;
+      this.queued.length = 0;
+      try { await this.agent.notify('session/cancel', { sessionId: this.active }); }
+      catch (error) { this.stopping = false; throw error; }
       this.ui.clearRequests();
     }
   }
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.queued.length = 0;
     this.ui.reset();
     this.connection.close();
     this.dispose();

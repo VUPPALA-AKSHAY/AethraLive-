@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AcpAdapter, launchers } from '../acp.js';
 import { agentAdapter, RUNTIMES } from '../agents.js';
 import type { Activity } from '../activity.js';
+import { render, telegramText, type StreamState } from '../protocol.js';
 
 const cwd = process.cwd();
 const signal = new AbortController().signal;
@@ -22,22 +23,23 @@ function fixture(label: string) {
   const agent = acp.agent()
     .onRequest('initialize', ({ client }) => {
       peer = client;
-      return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
+      return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, fork: {} } } };
     })
     .onRequest('session/list', ({ params }) => {
       assert.equal(params.cwd, cwd);
-      return { sessions: params.cursor ? [{ sessionId: 'b', cwd }] :
-        [{ sessionId: 'a', cwd, title: 'A' }, { sessionId: 'outside', cwd: cwd + '/different' }], nextCursor: params.cursor ? null : 'next' };
+      return { sessions: params.cursor ? [{ sessionId: 'original-b', cwd }] :
+        [{ sessionId: 'original-a', cwd, title: 'A' }, { sessionId: 'outside', cwd: cwd + '/different' }], nextCursor: params.cursor ? null : 'next' };
     })
     .onRequest('session/new', () => ({ sessionId: 'new' }))
-    .onRequest('session/load', async ({ params }) => {
-      await update(params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'old history' } });
-      if (params.sessionId === 'b') return {};
+    .onRequest('session/fork', async ({ params }) => {
+      const sessionId = params.sessionId.slice('original-'.length);
+      await update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'old history' } });
+      if (sessionId === 'b') return { sessionId };
       await update('a', { sessionUpdate: 'available_commands_update', availableCommands: [
         { name: '$review', description: '<review>' }, { name: 'check', description: 'Do a check' },
         ...Array.from({ length: 8 }, (_, i) => ({ name: '$very-long-name-' + 'a'.repeat(90) + i, description: 'demo' })),
       ] });
-      return { configOptions: [{ id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'one',
+      return { sessionId, configOptions: [{ id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'one',
         options: [{ value: 'two', name: 'Two' }] }] };
     })
     .onRequest('session/set_config_option', ({ params }) => { options.push(String(params.value)); return { configOptions: [] }; })
@@ -53,9 +55,20 @@ function fixture(label: string) {
         if (first.text === 'wait') { await stop.promise; return { stopReason: 'cancelled' as const }; }
       }
       await update('b', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'another thread' } });
+      await update('a', { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private reasoning' } });
       await update('a', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply' } });
       await update('a', { sessionUpdate: 'tool_call', title: 'Read', toolCallId: 't', rawInput: 'private metadata' });
       await update('a', { sessionUpdate: 'tool_call_update', toolCallId: 't', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'ok' } }] });
+      await update('a', { sessionUpdate: 'tool_call', toolCallId: 'shell', title: 'Run', kind: 'execute',
+        rawInput: { command: ['npm', 'test'], env: 'private metadata' } });
+      await update('a', { sessionUpdate: 'tool_call_update', toolCallId: 'shell',
+        content: [{ type: 'content', content: { type: 'text', text: '3 tests passed' } }] });
+      await update('a', { sessionUpdate: 'tool_call_update', toolCallId: 'shell', title: 'Done', status: 'completed' });
+      await update('a', { sessionUpdate: 'tool_call', toolCallId: 'build', kind: 'execute', title: 'Build', rawInput: { cmd: 'npm run build' } });
+      await update('a', { sessionUpdate: 'tool_call_update', toolCallId: 'build', status: 'failed',
+        rawOutput: { stderr: 'compiler error', env: 'private metadata' } });
+      await update('a', { sessionUpdate: 'tool_call', toolCallId: 'edit', title: 'Edit', kind: 'edit', locations: [{ path: 'src/app.ts' }] });
+      await update('a', { sessionUpdate: 'tool_call_update', toolCallId: 'edit', status: 'completed' });
       return { stopReason: 'end_turn' as const };
     });
   const adapter = new AcpAdapter(label, app => app.connect(agent), cwd);
@@ -78,7 +91,7 @@ test('local launchers are fixed and file observers never accept prompts', async 
   await assert.rejects(agentAdapter('constructor'), /Choose/);
 });
 
-for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
+for (const name of ['Codex', 'Claude Code', 'Antigravity', 'Custom ACP']) {
   test(name + ' keeps laptop ownership when a copy is possible, unsupported or denied', async () => {
     for (const mode of ['copy', 'missing', 'denied', 'same-id']) {
       const calls: string[] = [];
@@ -100,17 +113,17 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
       try {
         await a.initialize();
         await a.sessions();
-        await assert.rejects(a.selectForTelegram('other', true), /unavailable/);
+        await assert.rejects(a.select('other', true), /unavailable/);
         if (mode !== 'copy') {
-          await assert.rejects(a.selectForTelegram('desktop', false), /Cannot copy/);
+          await assert.rejects(a.select('desktop', false), /Cannot copy/);
           assert.equal(a.session, '');
           assert.ok(!calls.includes('new'));
         }
         const expected = mode === 'copy' ? 'copy' : 'new';
-        assert.equal(await a.selectForTelegram('desktop', true), expected);
+        assert.equal(await a.select('desktop', true), expected);
         assert.equal(a.telegramMode, expected);
         const count = calls.length;
-        assert.equal(await a.selectForTelegram(expected, false), expected);
+        assert.equal(await a.select(expected, false), expected);
         assert.equal(calls.length, count);
         await assert.rejects(a.prompt('desktop', 'hello'), /unavailable/);
         await a.prompt(expected, 'hello');
@@ -126,8 +139,8 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
     t.after(f.close);
     const a = f.adapter;
     await a.initialize();
-    assert.deepEqual((await a.sessions()).map(s => s.id), ['a', 'b']);
-    await a.select('a');
+    assert.deepEqual((await a.sessions()).map(s => s.id), ['original-a', 'original-b']);
+    assert.equal(await a.select('original-a'), 'a');
     const buttons = (await f.cmd('/menu')).buttons!.flat().map(b => b.data);
     assert.equal(a.details().model, 'one');
     assert.equal(a.details().skills, 9);
@@ -150,7 +163,19 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
     assert.deepEqual(f.options, ['two']);
     assert.deepEqual(f.prompts, ['$review this code', '/check files']);
     assert.deepEqual(f.events.filter(e => e.kind === 'text').map(e => e.text), ['reply', 'reply']);
-    assert.doesNotMatch(JSON.stringify(f.events), /private metadata|another thread|old history/);
+    assert.ok(f.events.some(e => e.state === 'Thinking'));
+    let state: StreamState = {};
+    const cards = new Map<string, string>();
+    for (const [index, activity] of f.events.entries()) {
+      const rendered = render({ type: 'activity', activity }, index, state);
+      state = rendered.state;
+      for (const a of rendered.actions) if (a.kind === 'text') cards.set(a.key, telegramText(a));
+    }
+    const visible = [...cards.values()].join('\n');
+    assert.match(visible, /Completed.*\n.*npm test\s+3 tests passed/);
+    assert.match(visible, /Failed.*\n.*npm run build\s+compiler error/);
+    assert.match(visible, /src\/app\.ts/);
+    assert.doesNotMatch(JSON.stringify(f.events), /private metadata|private reasoning|another thread|old history/);
     const stale = (await f.cmd('/skills')).buttons![0][0].data;
     await f.cmd('/skill review');
     await f.update('a', { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'newSkill', description: 'New' }] });
@@ -161,7 +186,7 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
     await a.prompt('a', 'do work');
     await waitFor(() => !a.busy());
     assert.equal(f.prompts.at(-1), '/newSkill do work');
-    await a.select('b');
+    assert.equal(await a.select('original-b'), 'b');
     assert.equal(a.details().model, undefined);
     assert.ok(!a.features().includes('skills'));
     assert.match((await f.cmd(choice)).text, /expired/);
@@ -169,11 +194,34 @@ for (const name of ['Codex', 'Claude Code', 'Antigravity']) {
   });
 }
 
+test('Telegram follow-ups wait for the active turn while approvals and stop stay responsive', async t => {
+  const f = fixture('Claude Code');
+  t.after(f.close);
+  const a = f.adapter;
+  await a.initialize(); await a.sessions(); assert.equal(await a.select('original-a'), 'a');
+  assert.equal(await a.enqueue('a', 'approval', signal), 0);
+  await waitFor(() => a.details().pending === 1);
+  assert.equal(await a.enqueue('a', 'first', signal), 1);
+  assert.equal(await a.enqueue('a', 'second', signal), 2);
+  await assert.rejects(a.enqueue('b', 'wrong thread', signal), /unavailable/);
+  assert.deepEqual(f.prompts, ['approval']);
+  const buttons = (await f.cmd('/permissions')).buttons!;
+  await f.cmd(buttons[0][0].data);
+  await waitFor(() => !a.busy());
+  assert.deepEqual(f.prompts, ['approval', 'first', 'second']);
+  await a.enqueue('a', 'wait', signal);
+  await waitFor(() => a.details().pending === 1);
+  await a.enqueue('a', 'cancel me', signal);
+  await f.cmd('/stop');
+  await waitFor(() => !a.busy());
+  assert.deepEqual(f.prompts, ['approval', 'first', 'second', 'wait']);
+});
+
 test('ACP approvals are explicit, one-time and cancelled by stop', async t => {
   const f = fixture('ACP');
   t.after(f.close);
   const a = f.adapter;
-  await a.initialize(); await a.sessions(); await a.select('a');
+  await a.initialize(); await a.sessions(); assert.equal(await a.select('original-a'), 'a');
   for (const task of ['approval', 'wait']) {
     await a.prompt('a', task);
     await waitFor(() => f.events.filter(e => e.state === 'Waiting for permission').length === (task === 'wait' ? 2 : 1));

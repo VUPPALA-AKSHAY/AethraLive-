@@ -8,10 +8,12 @@ import { createInterface } from 'node:readline/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import QRCode from 'qrcode';
 import { Journal, readJson, saveJson } from './local.js';
-import { agentAdapter, AGENTS, RUNTIMES } from './agents.js';
+import { agentAdapter, AGENTS, RUNTIMES, CodexConnectionError } from './agents.js';
 import type { AgentAdapter } from './adapter.js';
 import { runtimeCatalog, type ControlId } from './catalog.js';
+import { terminalChat as startTerminal } from './terminal-chat.js';
 import { AgentView, menuPage, panelCommand, panelKey } from './telegram-ui.js';
+import { CommandBrowser, discovery } from './command-browser.js';
 import { LiveQueue, projectPath, resumeChat } from './lifecycle.js';
 import { ghostOn, ghostOff, ghostStatus, handleGhost } from './ghost.js';
 import { installTasks, removeTasks, taskStatus } from './ghost-tasks.js';
@@ -31,19 +33,25 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
   // stdout belongs exclusively to the protocol transport in MCP mode.
   const log = mcp ? () => {} : console.log;
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    cwd: { type: 'string' }, observe: { type: 'boolean' }, new: { type: 'boolean' },
+    cwd: { type: 'string' }, observe: { type: 'boolean' }, new: { type: 'boolean' }, 'claude-channel': { type: 'boolean' },
     relay: { type: 'string' }, session: { type: 'string' }, 'select-session': { type: 'boolean' }, 'opencode-url': { type: 'string' }, agent: { type: 'string' }, events: { type: 'string' }, name: { type: 'string' }, home: { type: 'string' }, help: { type: 'boolean' },
   } });
-  if (values.help) { log('aethralive [connect|status|stop|unpair|agents|ghost|screen|mcp] [--agent ' + AGENTS.join('|') + '] [--observe] [--new] [--events FILE] [--relay URL] [--session ID] [--select-session] [--home DIR] [--cwd PROJECT]\nRun without a command to pair by QR/code, then resume the last session automatically. Use connect to pair without an agent. Node.js 24+ required.'); return; }
+  if (values.help) { log('aethralive [connect|status|stop|unpair|agents|ghost|screen|mcp|claude|antigravity] [--agent ' + AGENTS.join('|') + '] [--observe] [--new] [--events FILE] [--relay URL] [--session ID] [--select-session] [--home DIR] [--cwd PROJECT]\nRun without a command to pair by QR/code, then resume the last session automatically. Use connect to pair without an agent. Use claude to open Claude Code with the AethraLive development channel. Use antigravity for one shared terminal and Telegram chat. Node.js 24+ required.'); return; }
   const command = positionals[0] ?? 'watch';
   if (values.cwd) process.chdir(resolve(values.cwd));
-  if (command === 'mcp') {
+  if (command === 'claude') {
+    const { launchClaudeChannel } = await import('./claude-channel.js');
+    return launchClaudeChannel(values);
+  }
+  const terminal = command === 'antigravity';
+  if (command === 'mcp' || terminal) {
     const { serveMcp } = await import('./mcp.js');
     return serveMcp({
       relay: secureRelay(values.relay ?? process.env.AETHRALIVE_RELAY ?? defaultRelay),
       name: values.name ?? hostname(), home: resolve(values.home ?? process.env.AETHRALIVE_HOME ?? join(homedir(), '.aethralive')),
-      agent: values.agent, session: values.session, fresh: values.new,
-      prepare: (agent, signal) => agentAdapter(agent, { url: values['opencode-url'], signal, project: process.cwd() }),
+      terminal, agent: terminal ? 'antigravity' : values.agent, session: values.session,
+      fresh: terminal ? !values.session : values.new, claudeChannel: values['claude-channel'],
+      prepare: (agent, signal) => agentAdapter(agent, { url: values['opencode-url'], signal, project: process.cwd(), fresh: values.new }),
       watch: (input, directory) => main(['watch', '--home', directory, '--agent', input.agent,
         ...(input.session ? ['--session', input.session] : []), ...(input.fresh ? ['--new'] : []),
         ...(values['opencode-url'] ? ['--opencode-url', values['opencode-url']] : [])], input),
@@ -203,15 +211,25 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     const observe = values.observe || (!values.agent && agent === 'codex' && config.observe !== false);
     abort.signal.throwIfAborted();
     const project = mcp ? process.cwd() : undefined;
-    let adapter = mcp?.prepared ?? await agentAdapter(agent, { url: values['opencode-url'], events: values.events, session: values.session, observe, signal: abort.signal, project });
+    const openAgent = async (name: string, fresh = false, session?: string) => {
+      if (name === 'claude' && mcp?.sharedClaude && !fresh) return mcp.sharedClaude();
+      return agentAdapter(name, { url: values['opencode-url'], events: values.events, session, observe, signal: abort.signal, project, fresh });
+    };
+    let adapter = mcp?.prepared ?? await openAgent(agent, values.new, values.session);
     current = adapter;
     abort.signal.throwIfAborted();
     const listed = values.new ? [] : await adapter.sessions(abort.signal);
     const sessions = mcp && !values.session ? listed.filter(s => !s.parent && s.directory && projectPath(s.directory) === projectPath(process.cwd())) : listed;
     abort.signal.throwIfAborted();
     let session = values.session;
+    const hostThread = (name: string, target: AgentAdapter, chats: typeof listed) =>
+      name === 'codex' && target.telegramMode === 'shared' ? chats.find(chat => chat.id === process.env.CODEX_THREAD_ID)?.id : undefined;
+    if (!session && !values['select-session']) session = hostThread(agent, adapter, sessions);
     if (session && !sessions.some(s => s.id === session)) throw new Error(`Selected session was not found for ${agent}.`);
-    const saved = config.agent === agent ? config.session : config.sessions?.[agent];
+    // A previous Codex selection may be an inactive thread from an old bridge.
+    // Follow the host or the most recent project chat unless the user pins one.
+    const saved = agent === 'codex' && adapter.telegramMode === 'shared' ? undefined
+      : config.agent === agent ? config.session : config.sessions?.[agent];
     if (values.new) {
       if (session || values['select-session'] || !adapter.create) throw new Error('Use --new alone with an ACP agent.');
       session = await adapter.create();
@@ -243,15 +261,14 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     const displayPath = join(directory, 'display.json');
     const display = readJson(displayPath, { columns: 2, cards: true });
     let agentWorking = false;
-    const activate = async (target: AgentAdapter, id: string, allowNew = false) => {
-      if (mcp && target.selectForTelegram) return target.selectForTelegram(id, allowNew);
-      await target.select?.(id);
-      return id;
-    };
-    const telegramDetail = () => !mcp || !adapter.telegramMode ? '' : adapter.telegramMode === 'copy'
+    const activate = async (target: AgentAdapter, id: string, allowNew: boolean) =>
+      await target.select?.(id, allowNew) ?? id;
+    const hasTerminal = () => !!mcp?.terminal || (!mcp && agent === 'antigravity' && process.stdin.isTTY);
+    const sessionMode = () => hasTerminal() ? 'shared' as const : adapter.telegramMode ?? 'shared';
+    const telegramDetail = () => sessionMode() === 'shared' ? '' : adapter.telegramMode === 'copy'
       ? 'Telegram is using a copy of the chat. Your laptop chat stays separate. '
       : 'Telegram is using a new chat in this project without earlier messages. ';
-    session = await activate(adapter, session!, !values.session);
+    session = await activate(adapter, session!, !values.session && !values['select-session']);
     abort.signal.throwIfAborted();
     const saveSelection = (id: string) => {
       active.session = id; active.agent = agent; active.observe = !adapter.prompt;
@@ -265,6 +282,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     if (mcp?.pausedAt !== undefined) live.pausedAt = mcp.pausedAt;
     const setPaused = async (paused: boolean) => {
       if (paused) {
+        adapter.onPause?.();
         live.setPaused(true);
         if (mcp) mcp.pausedAt = live.pausedAt;
         await mcp?.rememberPause?.(true);
@@ -275,12 +293,19 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       }
     };
     let syncedEpoch: number | undefined;
+    let syncing: Promise<void> | undefined;
     const syncEpoch = async () => {
-      const epoch = live.epoch;
-      if (syncedEpoch === epoch) return;
-      await request(active.relay, '/stream', 'POST', active.credential, { epoch }, abort.signal);
-      syncedEpoch = epoch;
-      if (mcp) { mcp.epoch = epoch; mcp.pausedAt = live.pausedAt; }
+      // A chat switch, pause and interrupted turn can all invalidate delivery
+      // together. Never let a slower, older /stream write race the new epoch.
+      while (syncedEpoch !== live.epoch) {
+        const epoch = live.epoch;
+        syncing ??= request(active.relay, '/stream', 'POST', active.credential, { epoch }, abort.signal)
+          .then(() => {
+            syncedEpoch = epoch;
+            if (mcp) { mcp.epoch = epoch; mcp.pausedAt = live.pausedAt; }
+          }).finally(() => { syncing = undefined; });
+        await syncing;
+      }
     };
     await syncEpoch();
     const connected = () => live.receive({ type: 'activity', created: Date.now(), activity: { agent: adapter.label, session: live.root, kind: 'status', id: 'connected', state: 'Connected' } });
@@ -290,20 +315,27 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
     try { log(liveStartupLine(resolveLiveConfig(directory))); } catch { /* Live share config is optional. */ }
     let fatal: unknown;
     let activeSession = session!;
+    let turn = new AbortController();
+    const attachTerminal = () => hasTerminal() ? startTerminal(
+      () => ({ adapter, session: activeSession }), AbortSignal.any([abort.signal, turn.signal]), mcp?.terminal ?? stop,
+    ) : undefined;
+    let terminalChat = attachTerminal();
     const fileOnly = !adapter.prompt && !adapter.control;
     let legacyMenu = false;
     const features = (): ControlId[] | undefined => {
-      const ids: ControlId[] = adapter.features?.().filter(id => dashboard || id !== 'screen') ?? [];
+      const ids: ControlId[] = adapter.features?.().filter(id => (dashboard || id !== 'screen') && (!mcp?.terminal || id !== 'runtimes')) ?? [];
+      if (adapter.desktop) ids.push('history', 'copy');
       if (fileOnly && agent === 'codex' && !values.events) ids.push('sessions');
       if (!legacyMenu) ids.unshift(live.pausedAt === undefined ? 'pause' : 'continue');
       return ids;
     };
     let view = new AgentView();
+    let browser = new CommandBrowser();
     let panels = false, widgets = false, lastPanel = '', token = '', nextPanel = 0;
     const currentView = () => view.render({
       label: adapter.label, project: mcp ? basename(process.cwd()) : undefined,
       features: features() ?? [], details: adapter.details?.(), readOnly: fileOnly,
-      mode: mcp ? adapter.telegramMode ?? 'shared' : undefined,
+      mode: mcp || adapter.telegramMode ? sessionMode() : undefined, connectionHint: adapter.connectionHint?.(),
       paused: live.pausedAt !== undefined, busy: adapter.busy?.() || agentWorking,
       columns: display.columns, cards: display.cards,
     });
@@ -330,18 +362,23 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
         nextPanel = Date.now() + 1000 * Math.max(3, error instanceof ApiError ? error.retryAfter : 0);
       }
     };
-    const presence = () => ({ agent, session: activeSession, controls: !!adapter.control || fileOnly, features: features(), epoch: live.epoch, panel: true });
+    const presence = () => ({ agent, session: activeSession, controls: !!adapter.control || fileOnly, features: features(), epoch: live.epoch, panel: true,
+      ...discovery(adapter) });
     const subscribed = Promise.withResolvers<void>();
     const negotiated = Promise.withResolvers<void>();
-    const poll = async (extra = {}) => {
-      const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { ...presence(), ...extra }, abort.signal);
+    const poll = async (extra: { heartbeatOnly?: boolean; typing?: boolean } = {}, signal = abort.signal) => {
+      // Only heartbeat-only polls may be retried on a short deadline. A normal
+      // poll can claim a task and must not be abandoned on a slow response.
+      const result = await request(active.relay, '/commands/poll', 'POST', active.credential, { ...presence(), ...extra }, signal);
       panels = result.panel === true;
       widgets = result.widgets === true;
       negotiated.resolve();
-      if (mcp) mcp.lastSeen = Date.now();
+      if (mcp) {
+        if (mcp.lastSeen && Date.now() - mcp.lastSeen > 20000) lastPanel = '';
+        mcp.lastSeen = Date.now();
+      }
       return result;
     };
-    let turn = new AbortController();
     const switchTo = async (next: string, target = adapter, name = agent) => {
       next = await activate(target, next, target !== adapter);
       if (abort.signal.aborted) throw new Error('Watcher stopped.');
@@ -350,15 +387,20 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       turn = new AbortController();
       adapter = current = target;
       view = new AgentView();
+      browser = new CommandBrowser();
       agentWorking = false;
       live.switchRoot(next, name !== agent);
       agent = name; activeSession = next;
-      saveSelection(next);
+      terminalChat = attachTerminal();
       if (old !== adapter) old.close?.();
+      let saved = true;
+      try { saveSelection(next); } catch { saved = false; }
       connected();
       await syncEpoch();
       await poll({ heartbeatOnly: true });
+      terminalChat?.ready();
       log('Now streaming ' + adapter.label + ' · ' + next);
+      if (!saved) throw new Error('Chat switched, but the laptop could not save the selection for restart. Check /status.');
     };
     const watching = (async () => {
       while (!abort.signal.aborted) {
@@ -368,8 +410,12 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
           for await (const event of adapter.watch(activeSession, signal, subscribed.resolve)) {
             if (signal.aborted) break;
             const observed = activityFor(event);
-            if (observed && observed.session === activeSession) view.observe(observed);
-            if (observed?.kind === 'status' && observed.session === activeSession) agentWorking = ['Running', 'Retrying'].includes(observed.state ?? '');
+            if (observed && observed.session === activeSession) {
+              view.observe(observed);
+              if (adapter.desktop && live.pausedAt === undefined) browser.observe(observed);
+              terminalChat?.observe(observed);
+            }
+            if (observed?.kind === 'status' && observed.session === activeSession) agentWorking = ['Running', 'Retrying', 'Thinking'].includes(observed.state ?? '');
             if (live.receive(event)) void syncEpoch().catch(() => {});
           }
         } catch { /* Reconnection is handled inside adapter.watch; a turn abort ends the pass. */ }
@@ -382,6 +428,10 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
         await delay(2000, undefined, { signal }).catch(() => {});
       }
     })();
+    if (!mcp) {
+      if (telegramDetail()) log(telegramDetail().trim());
+      terminalChat?.ready();
+    }
     if (mcp) {
       // A valid link proves pairing only. Verify the agent stream and the
       // authenticated command channel before announcing readiness.
@@ -397,7 +447,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
         if (live.pausedAt !== undefined && mcp.announcePaused) {
           await request(active.relay, '/activity', 'POST', active.credential, {
             kind: 'text', id: 'ready-' + instance, key: 'mcp-ready-' + instance, epoch: live.epoch,
-            text: 'Connected to ' + adapter.label + ' in ' + basename(process.cwd()) + '. Updates are still paused. Use /continue to resume.',
+            text: 'Connected to ' + adapter.label + ' in ' + basename(process.cwd()) + '. Updates are still paused. ' + (adapter.connectionHint?.() ?? 'Use /continue to resume.'),
           }, abort.signal);
           mcp.announcePaused = false;
         } else if (live.pausedAt === undefined) {
@@ -409,7 +459,8 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
           }, abort.signal);
         }
         abort.signal.throwIfAborted();
-        mcp.status = () => ({ agent, session: activeSession, paused: live.pausedAt !== undefined, sessionMode: adapter.telegramMode ?? 'shared' });
+        terminalChat?.ready();
+        mcp.status = () => ({ agent, session: activeSession, paused: live.pausedAt !== undefined, sessionMode: sessionMode() });
       } catch (error) {
         stop();
         await watching;
@@ -417,23 +468,32 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
       }
     }
     const heartbeat = (async () => {
-      if (fileOnly) return; // The command poll already keeps a read-only feed online.
       while (!abort.signal.aborted) {
+        const started = Date.now();
+        let interval = 4000;
         try {
-          await poll({ heartbeatOnly: true, typing: live.pausedAt === undefined && agentWorking });
+          await poll({ heartbeatOnly: true, typing: live.pausedAt === undefined && agentWorking },
+            AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]));
+          interval = Math.max(750, 4000 - (Date.now() - started));
         } catch (error) {
+          if (abort.signal.aborted) return;
           if (error instanceof ApiError && error.status === 401) { fatal = error; stop(); return; }
           if (error instanceof ApiError && error.status === 404) return;
+          interval = 750;
           console.error('Presence heartbeat delayed; Telegram may briefly report this laptop offline.');
         }
-        await delay(4000, undefined, { signal: abort.signal }).catch(() => {});
+        await delay(interval, undefined, { signal: abort.signal }).catch(() => {});
       }
     })();
     const commands = (async () => {
       while (!abort.signal.aborted) {
+        let interval = 2000;
         try {
           const result = await poll();
           if (typeof result.text === 'string' && result.text.trim()) {
+            // Keep the idle polling rate low. While the user is navigating,
+            // process the next update promptly, still spacing Telegram replies.
+            interval = 1000;
             let ok = false, reply: string | undefined, format: 'html' | undefined;
             let buttons: Array<Array<{ text: string; data?: string; url?: string }>> | undefined;
             try {
@@ -444,10 +504,15 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 if (!resolved) throw new Error('These controls changed. Open /menu for the current agent.');
                 text = resolved;
               }
-              if (/^\/menu(?: \d+)?$/i.test(text)) {
+              const resolved = text.startsWith('/') ? await browser.resolve(text, adapter, currentView(), abort.signal) : text;
+              if (typeof resolved === 'string') text = resolved;
+              if (typeof resolved !== 'string') {
+                reply = resolved.text; buttons = resolved.buttons; format = 'html'; ok = true;
+              } else if (/^\/menu(?: \d+)?$/i.test(text)) {
                 const page = menuPage(currentView(), Number(text.split(' ')[1]));
                 reply = page.text; buttons = page.buttons; format = 'html'; ok = true;
               } else if (/^\/pause$/i.test(text)) {
+                browser = new CommandBrowser();
                 let handoffReady = true;
                 try { await setPaused(true); } catch { handoffReady = false; }
                 await syncEpoch();
@@ -458,8 +523,15 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 buttons = [[{ text: 'Continue updates', data: '/continue' }, ...(features()?.includes('sessions') ? [{ text: 'Choose chat', data: '/sessions' }] : [])]];
                 ok = true;
               } else if (live.pausedAt !== undefined && resumeCommand.test(text)) {
+                const hint = adapter.connectionHint?.();
+                if (hint) throw new Error('Updates are still paused. ' + hint);
                 const chats = await adapter.sessions();
-                const next = mcp?.resumedHandoff
+                // Codex can start MCP before writing the new desktop thread.
+                // Re-scan at /continue unless the host already identified a thread.
+                const sharedCodex = agent === 'codex' && adapter.telegramMode === 'shared';
+                const pinned = sharedCodex && (values.session === activeSession || process.env.CODEX_THREAD_ID === activeSession);
+                const keepSession = mcp?.terminal || pinned || !!adapter.create || (mcp?.resumedHandoff && !sharedCodex);
+                const next = keepSession
                   ? chats.find(chat => chat.id === activeSession) ?? { id: activeSession, name: activeSession }
                   : resumeChat(chats, activeSession, live.pausedAt);
                 if (!next) {
@@ -494,6 +566,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 } else throw new Error('Read-only activity feed. Use /pause or /continue.');
                 ok = true;
               } else if (/^\/runtimes?(\s|$)/i.test(text)) {
+                if (mcp?.terminal) throw new Error('This terminal is attached to Antigravity. Use /pause before switching apps.');
                 const available = RUNTIMES.filter(id => id !== 'acp' || process.env.AETHRALIVE_ACP_COMMAND);
                 const [, requested, confirm] = text.split(/\s+/);
                 const choice = available.find(id => id === requested);
@@ -501,16 +574,21 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                   reply = 'Current agent · ' + adapter.label + '\nChoose an agent for this project. Each keeps its own chats.';
                   buttons = [...available.map(id => [{ text: (id === agent ? '✓ ' : '') + runtimeCatalog[id].label, data: '/runtime ' + id }]), [{ text: 'Menu', data: '/menu' }]];
                 } else if (confirm !== 'confirm' && confirm !== 'fresh') {
-                  reply = 'Switch to ' + runtimeCatalog[choice].label + '? AethraLive will resume its project chat or create one if needed.';
+                  reply = 'Switch to ' + runtimeCatalog[choice].label + '? ' + (choice === 'codex'
+                    ? 'Keep your laptop chat open to share it. New chat starts a separate Telegram conversation.'
+                    : choice === 'antigravity' || choice === 'claude'
+                      ? 'Telegram will use a copy or a new chat and leave the laptop conversation open.'
+                      : 'AethraLive will use a chat in this project.');
                   buttons = [[{ text: 'Switch', data: '/runtime ' + choice + ' confirm' },
                     ...(runtimeCatalog[choice].protocol === 'acp' ? [{ text: 'New chat', data: '/runtime ' + choice + ' fresh' }] : []),
                     { text: 'Cancel', data: '/menu' }]];
                 } else {
                   if (agentWorking || adapter.busy?.()) throw new Error('Wait for the run to finish or use /stop.');
-                  const target = await agentAdapter(choice, { url: values['opencode-url'], signal: abort.signal, project });
+                  const target = await openAgent(choice, confirm === 'fresh');
                   try {
                     const list = confirm === 'fresh' ? [] : (await target.sessions()).filter(s => !s.parent && s.directory && projectPath(s.directory) === projectPath(process.cwd()));
-                    const next = confirm === 'fresh' ? await target.create?.() : list.find(s => s.id === active.sessions?.[choice])?.id ??
+                    const preferred = choice === 'codex' ? hostThread(choice, target, list) : active.sessions?.[choice];
+                    const next = confirm === 'fresh' ? await target.create?.() : list.find(s => s.id === preferred)?.id ??
                       list.sort((x, y) => (y.updated ?? 0) - (x.updated ?? 0))[0]?.id ?? await target.create?.();
                     if (!next) throw new Error('Open a chat in this project locally first.');
                     await switchTo(next, target, choice);
@@ -571,6 +649,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 buttons = control.buttons;
                 if (buttons && display.columns === 1 && /^\/(models|model)(\s|$)/.test(text)) buttons = buttons.flat().map(button => [button]);
                 format = 'html';
+                if (text === '/status' && telegramDetail()) reply += '\n' + telegramDetail().trim();
                 if (control.session && !abort.signal.aborted) {
                   if (control.session !== activeSession) await switchTo(control.session);
                   if (telegramDetail()) reply += '\n' + telegramDetail().trim();
@@ -584,7 +663,16 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
                 throw new Error('Commands are unavailable for this agent.');
               } else if (adapter.prompt) {
                 if (live.pausedAt !== undefined) throw new Error('Updates are paused. Use /continue or choose a chat in /sessions before sending a task.');
-                await adapter.prompt(activeSession, text, abort.signal);
+                if (adapter.enqueue) {
+                  const position = await adapter.enqueue(activeSession, text, abort.signal);
+                  terminalChat?.incoming(text);
+                  if (position) reply = 'Queued after the current turn (' + position + '). /stop cancels the run and queued messages.';
+                } else {
+                  await adapter.prompt(activeSession, text, abort.signal);
+                  if (agent === 'codex' && adapter.telegramMode === 'shared') {
+                    reply = 'Queued in Codex. Keep the selected chat open on your laptop.';
+                  }
+                }
                 ok = true;
                 log('Telegram task submitted to ' + adapter.label + '.');
               }
@@ -592,7 +680,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
               if (!abort.signal.aborted) {
                 ok = false; buttons = undefined; format = undefined;
                 console.error('A Telegram request failed. Check the selected agent and session.');
-                reply = error instanceof Error && error.constructor === Error && !/https?:|authorization|Bearer/i.test(error.message)
+                reply = error instanceof Error && !('syscall' in error) && (error.constructor === Error || error instanceof CodexConnectionError) && !/https?:|authorization|Bearer/i.test(error.message)
                   ? error.message.slice(0, 1000) : 'Request failed. Check the local agent and /status.';
               }
             }
@@ -615,7 +703,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
           if (error instanceof ApiError && error.status === 401) { fatal = error; stop(); return; }
           console.error('Telegram task polling delayed.');
         }
-        await delay(2000, undefined, { signal: abort.signal }).catch(() => {});
+        await delay(interval, undefined, { signal: abort.signal }).catch(() => {});
       }
     })();
     const delivery = (async () => {
@@ -626,6 +714,7 @@ async function main(args = process.argv.slice(2), mcp?: McpWatch): Promise<void>
         try {
           const generation = live.epoch, turn = live.controller.signal;
           await syncEpoch();
+          if (turn.aborted) continue;
           try {
             await refreshPanel();
             await journal.drain(async (action: Action) => {

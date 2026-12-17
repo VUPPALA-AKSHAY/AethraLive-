@@ -57,13 +57,20 @@ export class LiveQueue {
     const root = a.root !== false && a.session === this.root;
     let changed = false;
     const idleStop = root && a.kind === 'status' && a.state === 'Idle' && !this.completed && !this.stopped;
-    if (root && (isInterrupted(a) || idleStop) && !this.stopped) {
+    // A transient file read error leaves the source cursor and the running
+    // turn intact. Preserve pending output and the original Telegram tool ID.
+    const interrupted = event.type !== 'transcript.connection' && isInterrupted(a);
+    if (root && interrupted) this.completed = false;
+    if (root && (interrupted || idleStop) && !this.stopped) {
       this.controller.abort(); this.controller = new AbortController(); this.epoch++;
       this.journal.discardPending(); this.stopped = true; changed = true;
     } else if (root && a.kind === 'status' && a.state === 'Running') { this.stopped = false; this.completed = false; }
-    const completedNow = root && a.kind === 'status' && ['Completed', 'Failed'].includes(a.state ?? '');
+    const completedNow = root && !this.stopped && a.kind === 'status' && ['Completed', 'Failed'].includes(a.state ?? '');
     if (completedNow) { this.completed = true; this.stopped = true; }
-    if (this.stopped && !changed && !completedNow) {
+    // Background commands may finish after the host closes the turn. Only
+    // their terminal results may pass, never new work or a cancelled turn.
+    const lateResult = root && this.completed && a.kind === 'tool' && ['Completed', 'Failed', 'Cancelled'].includes(a.state ?? '');
+    if (this.stopped && !changed && !completedNow && !lateResult) {
       // Keep suppressed native data locally without leaving it pending for later delivery.
       this.journal.append({ ...event, suppressed: true });
       return changed;

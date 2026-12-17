@@ -8,6 +8,7 @@ import { TelegramError, type TelegramApi } from './telegram.js';
 import { WIDGET_HTML, widgetData, type WidgetStatus } from './widget.js';
 import { validHandoff, pairingInput, pairingHelp } from './pairing.js';
 import { LocalCommands } from './local-commands.js';
+import { telegramInput } from './catalog.js';
 
 async function json(req: IncomingMessage): Promise<any> {
   let size = 0; const chunks: Buffer[] = [];
@@ -123,7 +124,7 @@ export function createRelay(store: Store, telegram: TelegramApi, username: strin
     const m = callback?.message ?? update?.message;
     const from = callback?.from ?? m?.from;
     if (!m || m.chat?.type !== 'private' || !from || from.is_bot || !Number.isSafeInteger(m.chat.id) || m.chat.id !== from.id) return;
-    const text = String(callback ? callback.data : m.text ?? '').trim();
+    const text = telegramInput(m, callback?.data);
     if (callback) {
       if (typeof callback.id !== 'string' || !text.startsWith('/') || Buffer.byteLength(text) > 64 || !Number.isSafeInteger(m.message_id)) return;
       await telegram.call('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});

@@ -34,7 +34,12 @@ export function openCodeActivity(raw: { type: string; data?: Record<string, unkn
   const states: Record<string, string> = { 'session.execution.started': 'Running', 'session.execution.succeeded': 'Completed', 'session.execution.failed': 'Failed', 'session.execution.interrupted': 'Stopped', 'session.idle': 'Idle', 'session.deleted': 'Offline', 'permission.asked': 'Waiting for permission', 'permission.replied': 'Running', 'session.retry.scheduled': 'Retrying', 'aethralive.watching': 'Connected', 'aethralive.capture-gap': 'Offline' };
   const state = type === 'session.status' ? ({ busy: 'Running', idle: 'Idle', retry: 'Retrying' }[String(status?.type)]) : states[type];
   if (state) return { ...a, kind: 'status', state, text: type === 'permission.asked' ? [d.action, readable(d.resources)].filter(Boolean).join('\n') : undefined };
-  if (type === 'session.shell.started' || type === 'session.shell.ended') { const shell = d.shell as Record<string, unknown> | undefined; return { ...a, kind: 'tool', id: `shell:${shell?.id ?? a.id}`, title: 'Terminal', input: string(shell?.command), text: readable(d.output), state: type.endsWith('ended') ? 'Completed' : 'Running' }; }
+  if (type === 'session.shell.started' || type === 'session.shell.ended') {
+    const shell = d.shell as Record<string, unknown> | undefined;
+    const failed = shell?.status === 'timeout' || shell?.status === 'killed' || (typeof shell?.exit === 'number' && shell.exit !== 0);
+    return { ...a, kind: 'tool', id: 'shell:' + (shell?.id ?? a.id), title: 'Terminal', input: string(shell?.command) || undefined,
+      text: readable(d.output), state: type.endsWith('started') ? 'Running' : failed ? 'Failed' : 'Completed' };
+  }
   if (type === 'session.step.failed') return { ...a, kind: 'notice', title: 'Error', text: readable(d.error) };
   if (type === 'session.skill.activated' || type === 'session.instructions.updated') return { ...a, kind: 'notice', title: type.includes('skill') ? 'Skill loaded' : 'Instructions updated', text: string(d.name) };
 }

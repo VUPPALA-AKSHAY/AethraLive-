@@ -1,12 +1,28 @@
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, truncateSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render, type RawEvent, type StreamState, type Action } from './protocol.js';
 
 export function saveJson(path: string, value: unknown) {
-  const temporary = `${path}.tmp`;
-  const fd = openSync(temporary, 'w', 0o600);
-  try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temporary, path);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(temporary, 'wx', 0o600);
+  try {
+    try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
+    // Windows readers can briefly block a replace. Keep the old file intact
+    // and retry only the rename, with at most 155 ms of total backoff.
+    for (let wait = 5; ; wait *= 2) {
+      try { renameSync(temporary, path); return; }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const locked = code === 'EBUSY' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'));
+        if (!locked || wait > 80) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+      }
+    }
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* Preserve the original write error. */ }
+    throw error;
+  }
 }
 export function readJson<T>(path: string, fallback: T): T {
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : fallback;
